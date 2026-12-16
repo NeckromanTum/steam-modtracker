@@ -223,6 +223,24 @@ class Worker(threading.Thread):
                 raise ValueError(plain(res))
             self.event(f"Отслеживается: {b.data['items'][iid]['title']}")
             self.post("select", iid)
+        elif cmd == "add_many":
+            ids = tb.extract_ids(arg or "")
+            if not ids:
+                raise ValueError("Не найдено ссылок на Steam Workshop.")
+            self.post("busy", f"Добавляю {len(ids)} сборок/модов…")
+            added, skipped, errors = b.track_many(LOCAL, ids)
+            msg = f"Добавлено: {len(added)}"
+            if skipped:
+                msg += f", уже отслеживается: {len(skipped)}"
+            if errors:
+                msg += f", ошибок: {len(errors)}"
+            self.event(msg, toast=True)
+            for iid in added[:3]:
+                self.event(f"  ✓ {b.data['items'][iid]['title']}")
+            for iid, err in errors[:3]:
+                self.event(f"  ✗ {iid}: {err[:60]}")
+            if added:
+                self.post("select", added[0])
         elif cmd == "remove" and arg in u["items"]:
             title = b.data["items"][arg]["title"]
             u["items"].remove(arg)
@@ -767,37 +785,60 @@ class App:
         initial = ""
         try:
             clip = self.root.clipboard_get()
-            if tb.parse_id(clip) and len(clip) < 300:
+            if tb.extract_ids(clip) and len(clip) < 1000:
                 initial = clip.strip()
         except tk.TclError:
             pass
         w, f = self.dialog("Добавить сборку или мод")
         ttk.Label(f, text="Добавить сборку или мод", style="Title.Card.TLabel").pack(anchor="w")
-        ttk.Label(f, text="Вставьте ссылку на сборку или отдельный мод Steam Workshop.\n"
-                          "Игра, состав сборки и совместимость модов определятся сами.",
+        ttk.Label(f, text="Вставьте текст со ссылками на сборки и моды Steam Workshop.\n"
+                          "Или просто числа (ID модов). Все ссылки найдутся автоматически.",
                   style="Muted.Card.TLabel", justify="left").pack(anchor="w", pady=(6, 14))
+
         v = tk.StringVar(value=initial)
-        e = ttk.Entry(f, textvariable=v, width=70)
-        e.pack(fill="x")
-        ttk.Label(f, text=f"Например: {tb.WORKSHOP}?id=3844920553",
-                  style="Muted.Card.TLabel").pack(anchor="w", pady=(6, 0))
+        v_preview = tk.StringVar(value="")
+
+        # Text поле для ввода
+        tf = ttk.Frame(f)
+        tf.pack(fill="both", expand=True, pady=(0, 8))
+        t = tk.Text(tf, height=5, wrap="word", font=(FONT, 9), relief="flat", borderwidth=1)
+        t.pack(fill="both", expand=True, side="left")
+        t.insert("1.0", initial)
+        sb = ttk.Scrollbar(tf, orient="vertical", command=t.yview)
+        t.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+
+        def update_preview(*_):
+            text = t.get("1.0", "end-1c")
+            ids = tb.extract_ids(text)
+            if ids:
+                v_preview.set(f"✓ Найдено {len(ids)} ссылок: " + ", ".join(ids[:5]) + ("..." if len(ids) > 5 else ""))
+            else:
+                v_preview.set("✗ Ссылок не найдено")
+
+        t.bind("<KeyRelease>", update_preview)
+        update_preview()
+
+        # Превью
+        ttk.Label(f, textvariable=v_preview, style="Muted.Card.TLabel").pack(anchor="w", pady=(0, 12))
+        ttk.Label(f, text=f"Пример: {tb.WORKSHOP}?id=3844920553", style="Muted.Card.TLabel").pack(anchor="w", pady=(0, 0))
 
         def ok(*_):
-            link = v.get().strip()
-            if not tb.parse_id(link):
-                messagebox.showerror("Добавить", "Не вижу здесь ссылки на Steam Workshop.", parent=w)
+            text = t.get("1.0", "end-1c").strip()
+            ids = tb.extract_ids(text)
+            if not ids:
+                messagebox.showerror("Добавить", "Не найдено ссылок на Steam Workshop.", parent=w)
                 return
-            self.send("add", link)
+            self.send("add_many", text)
             w.destroy()
 
         btns = ttk.Frame(f, style="Card.TFrame")
         btns.pack(fill="x", pady=(18, 0))
         ttk.Button(btns, text="Отмена", command=w.destroy).pack(side="right")
         ttk.Button(btns, text="Добавить", style="Accent.TButton", command=ok).pack(side="right", padx=(0, 8))
-        e.bind("<Return>", ok)
+        t.bind("<Control-Return>", ok)
         self.show_dialog(w)
-        e.focus_set()
-        e.select_range(0, "end")
+        t.focus_set()
 
     def check(self, iid):
         if not (self.snap and self.snap["items"]) or (iid is not None and not self.current()):

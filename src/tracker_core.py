@@ -151,6 +151,33 @@ def parse_id(text):
     return m.group(1) if m else None
 
 
+_ID_PARAM = re.compile(r"[?&](?:id|publishedfileid|appid)=(\d+)")
+_ID_BARE = re.compile(r"(?<![\d/])\d{5,12}(?![\d.])")
+
+
+def extract_ids(text):
+    """Все ID из произвольного текста: ссылки ?id=, changelog/NNNN, голые числа."""
+    if not text:
+        return []
+    found, seen = [], set()
+
+    def add(v):
+        v = str(v)
+        if v not in seen:
+            seen.add(v)
+            found.append(v)
+
+    for m in _ID_PARAM.finditer(text):
+        add(m.group(1))
+    for m in re.finditer(r"/sharedfiles/(?:filedetails/changelog|filedetails|sharedfile)/?(\d+)", text):
+        add(m.group(1))
+    # голые числа — только если в тексте нет параметров id= (иначе даты/версии попадут)
+    if not _ID_PARAM.search(text):
+        for m in _ID_BARE.finditer(text):
+            add(m.group(0))
+    return found
+
+
 def http_get(url, headers=None):
     req = urllib.request.Request(url, headers=headers or {"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=30) as r:
@@ -633,6 +660,26 @@ class Tracker:
         self.save()
         kind = "сборку" if self.data["items"][iid]["kind"] == "collection" else "мод"
         return f"Отслеживаю {kind}. Сообщу, когда что-то обновится.\n\n" + self.status_text(iid)
+
+    def track_many(self, chat, ids):
+        """Добавляет несколько сборок/модов. Возвращает (добавлено, пропущено, ошибки)."""
+        added, skipped, errors = [], [], []
+        u = self.data["users"][str(chat)]
+        for iid in ids:
+            if iid in u["items"]:
+                skipped.append(iid)
+                continue
+            if len(u["items"]) >= int(self.cfg["max_items"]):
+                errors.append((iid, f"достигнут лимит {self.cfg['max_items']} сборок/модов"))
+                break
+            try:
+                self.track(chat, iid)
+                added.append(iid)
+            except Exception as e:
+                log(f"track_many {iid}: {e}")
+                errors.append((iid, str(e)))
+            self.save()
+        return added, skipped, errors
 
     def active(self, chat):
         u = self.data["users"][str(chat)]
