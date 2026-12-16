@@ -52,12 +52,15 @@ jobs:
           Remove-Item $zip; Compress-Archive build/dist/SteamModTracker $zip.FullName
           Remove-Item $pfx
 
-      - name: Контрольные суммы
+      - name: Checksums
         shell: pwsh
         run: |
-          Get-ChildItem build/dist -File -Include *.exe,*.zip | ForEach-Object {
-            "$((Get-FileHash $_.FullName).Hash.ToLower())  $($_.Name)"
-          } | Out-File build/dist/SHA256SUMS.txt -Encoding ascii
+          $exe = Get-ChildItem build/dist/SteamModTracker.exe | Select-Object -First 1
+          $zip = Get-ChildItem build/dist -Filter *.zip | Select-Object -First 1
+          "$((Get-FileHash $exe.FullName).Hash.ToLower())  $($exe.Name)" | Out-File -Append build/dist/SHA256SUMS.txt -Encoding ascii
+          "$((Get-FileHash $zip.FullName).Hash.ToLower())  $($zip.Name)" | Out-File -Append build/dist/SHA256SUMS.txt -Encoding ascii
+          Get-Item $exe,$zip | Select-Object Name,Length | Format-Table -AutoSize
+          if ($exe.Length -eq 0 -or $zip.Length -eq 0) { throw "Empty file in build/dist" }
 
       - uses: actions/upload-artifact@v4
         with:

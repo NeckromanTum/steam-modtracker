@@ -1,4 +1,4 @@
-<#
+﻿<#
 Сборка SteamModTracker.exe и архива для релиза.
 
   .\build\build.ps1                  # сборка без подписи
@@ -61,3 +61,6 @@ if (Test-Path $rar) {
 Get-ChildItem "$b\dist" -File | ForEach-Object {
     "{0}  {1:N1} МБ  SHA256 {2}" -f $_.Name, ($_.Length / 1MB), (Get-FileHash $_.FullName).Hash
 }
+# Пустой архив на GitHub даёт ошибку «size must be greater than or equal to 1».
+Get-ChildItem "$b\dist" -File | Where-Object { $_.Length -eq 0 } |
+    ForEach-Object { throw "Empty file: $($_.FullName)" }
