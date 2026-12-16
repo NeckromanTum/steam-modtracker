@@ -356,14 +356,53 @@ class Tracker:
         """{id мода: сколько модов сборки от него зависят} (0 — библиотека по названию)."""
         mods = self.data["items"][iid]["mods"]
         cnt = {}
+
+        # 1. Ручные метки автора (если есть)
+        author_crit = self.data["items"][iid].get("author_critical", [])
+        for fid in author_crit:
+            if fid in mods and not mods[fid].get("missing"):
+                cnt[fid] = cnt.get(fid, 0)  # сохранить или установить 0
+
+        # 2. Автоматические: RequiredItems зависимости
         for fid in mods:
+            if fid in cnt:
+                continue  # уже помечена автором
             for r in self.data["deps"].get(fid, {}).get("req", []):
                 if r in mods and r != fid:
                     cnt[r] = cnt.get(r, 0) + 1
+
+        # 3. Библиотеки по названию
         for fid, m in mods.items():
             if fid not in cnt and not m.get("missing") and LIB_RE.search(m.get("title", "")):
                 cnt[fid] = 0
+
         return cnt
+
+    def set_critical(self, iid, critical_ids):
+        """Сохранить ручные метки критических модов автора сборки."""
+        if iid not in self.data["items"]:
+            raise ValueError(f"Сборка {iid} не найдена")
+        mods = self.data["items"][iid]["mods"]
+        # Валидация: только существующие моды
+        valid = [fid for fid in critical_ids if fid in mods and not mods[fid].get("missing")]
+        self.data["items"][iid]["author_critical"] = valid
+        self.save()
+        log(f"Критические моды сборки {iid}: {len(valid)} помечено")
+
+    def export_critical(self, iid):
+        """Экспортировать разметку критических модов в JSON для обмена."""
+        if iid not in self.data["items"]:
+            raise ValueError(f"Сборка {iid} не найдена")
+        it = self.data["items"][iid]
+        crit = self.critical(iid)
+        return {
+            "id": iid,
+            "title": it.get("title", iid),
+            "app": it.get("app"),
+            "kind": it.get("kind"),
+            "exported_at": datetime.now().isoformat(),
+            "critical_mods": {fid: it["mods"][fid].get("title", fid) for fid in crit}
+        }
 
     def deps_coverage(self, iid):
         mods = [f for f, m in self.data["items"][iid]["mods"].items() if not m.get("missing")]

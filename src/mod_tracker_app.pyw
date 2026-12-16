@@ -265,6 +265,13 @@ class Worker(threading.Thread):
                 b.data["check_time"] = arg.pop("check_time")
             b.data["app"].update(arg)
             b.cfg["version_threshold"] = b.data["app"]["threshold"]
+        elif cmd == "set_critical":
+            iid, crit_ids = arg
+            try:
+                b.set_critical(iid, crit_ids)
+                self.event(f"Критические моды сборки сохранены ({len(crit_ids)} модов)")
+            except Exception as e:
+                raise ValueError(f"Ошибка сохранения: {e}")
         b.save()
         self.publish()
         self.post("idle")
@@ -469,6 +476,7 @@ class App:
         ttk.Button(bar, text="Проверить выбранную", command=lambda: self.check(self.sel)).pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="Проверить всё", command=lambda: self.check(None)).pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="✕  Удалить", command=self.remove).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="⚙  Критические моды", command=self.author_dialog).pack(side="left", padx=(8, 0))
 
         status = ttk.Frame(outer, padding=(2, 8, 0, 0))
         status.pack(side="bottom", fill="x")
@@ -780,6 +788,78 @@ class App:
         w.deiconify()
         set_titlebar(w, self.prefs["theme"] == "dark")
         w.grab_set()
+
+    def author_dialog(self):
+        """Редактирование критических модов выбранной сборки."""
+        it = self.current()
+        if not it or it["kind"] != "collection":
+            messagebox.showwarning(APP_NAME, "Выберите сборку (не отдельный мод)", parent=self.root)
+            return
+
+        iid = it["id"]
+        w, f = self.dialog(f"Критические моды: {it['title'][:50]}")
+
+        # Список модов с чекбоксами
+        ttk.Label(f, text="Отметьте критически важные моды:", style="Muted.Card.TLabel").pack(anchor="w", pady=(0, 10))
+
+        lf = ttk.Frame(f)
+        lf.pack(fill="both", expand=True, pady=(0, 12))
+        sb = ttk.Scrollbar(lf)
+        sb.pack(side="right", fill="y")
+
+        tv = ttk.Treeview(lf, columns=("crit", "title", "updated"), show="headings", selectmode="none", yscrollcommand=sb.set)
+        sb.configure(command=tv.yview)
+        tv.heading("crit", text="✓", command=lambda: None)
+        tv.heading("title", text="МОД")
+        tv.heading("updated", text="ОБНОВЛЁН")
+        tv.column("crit", width=30, anchor="center")
+        tv.column("title", width=400)
+        tv.column("updated", width=100, anchor="center")
+        tv.pack(fill="both", expand=True)
+
+        # Получить критические моды
+        crit = self.snap["crit"] if self.snap else {}
+        mods = [(fid, m[1], m[2], fid in crit) for fid, m in it["mods"] if m[3] != "missing"]
+
+        # Добавить строки
+        for fid, title, updated, is_crit in sorted(mods, key=lambda x: (-x[3], -x[2])):
+            val = "☑" if is_crit else "☐"
+            tv.insert("", "end", values=(val, plain(title), fmt(updated)), tags=("crit" if is_crit else "",))
+
+        # Переключение при клике
+        def toggle_crit(e):
+            sel = tv.selection()
+            if not sel:
+                return
+            iid_row = sel[0]
+            vals = tv.item(iid_row, "values")
+            fid = [m[0] for m in mods if plain(m[1]) == vals[1]][0] if vals else None
+            if not fid:
+                return
+            crit_list = list(crit.keys())
+            if fid in crit_list:
+                crit_list.remove(fid)
+            else:
+                crit_list.append(fid)
+            # Обновить чекбокс
+            new_val = "☑" if fid in crit_list else "☐"
+            tv.item(iid_row, values=(new_val, vals[1], vals[2]))
+
+        tv.bind("<Button-1>", toggle_crit)
+
+        # Кнопки
+        btns = ttk.Frame(f, style="Card.TFrame")
+        btns.pack(fill="x", pady=(12, 0))
+        ttk.Button(btns, text="Отмена", command=w.destroy).pack(side="right")
+
+        def save_crit():
+            # Собрать список отмеченных модов
+            crit_ids = [m[0] for m in mods if tv.item([t for t in tv.get_children() if tv.item(t, "values")[1] == plain(m[1])][0] if [t for t in tv.get_children() if tv.item(t, "values")[1] == plain(m[1])] else "")["values"][0] == "☑"]
+            self.send("set_critical", (iid, crit_ids))
+            w.destroy()
+
+        ttk.Button(btns, text="Сохранить", style="Accent.TButton", command=save_crit).pack(side="right", padx=(0, 8))
+        self.show_dialog(w)
 
     def add(self):
         initial = ""

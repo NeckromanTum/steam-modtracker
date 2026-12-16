@@ -1,0 +1,58 @@
+[
+  {
+    "id": "cyberpunk-2077",
+    "title": "Cyberpunk 2077",
+    "release_date": "2020-12-10",
+    "version": "2.08",
+    "platforms": ["PC"]
+  },
+  {
+    "id": "elder-scrolls-v6",
+    "title": "The Elder Scrolls VI",
+    "release_date": "2025-03-11",
+    "version": "1.0",
+    "platforms": ["PC"]
+  },
+  {
+    "id": "god-of-war-raider",
+    "title": "God of War: Ragnarök (Reaper's Feather)",
+    "release_date": "2024-11-18",
+    "version": "1.0",
+    "platforms": ["PC"]
+  },
+  {
+    "id": "starfield",
+    "title": "Elden Ring",
+    "release_date": "2023-02-24",
+    "version": "1.12",
+    "platforms": ["PC"]
+  },
+  {
+    "id": "hollow-knight",
+    "title": "Hollow Knight: Silksong",
+    "release_date": "2023-06-04",
+    "version": "1.0",
+    "platforms": ["PC"]
+  },
+  {
+    "id": "minecraft-legacy",
+    "title": "Minecraft Legacy",
+    "release_date": "2011-11-18",
+    "version": "1.24",
+    "platforms": ["PC"]
+  },
+  {
+    "id": "zelda-totk",
+    "title": "The Legend of Zelda: Tears of the Kingdom",
+    "release_date": "2023-05-12",
+    "version": "1.0",
+    "platforms": ["PC"]
+  },
+  {
+    "id": "horizon-far",
+    "title": "Horizon Forbidden West",
+    "release_date": "2022-02-18",
+    "version": "2.4",
+    "platforms": ["PC"]
+  }
+]

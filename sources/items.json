@@ -1,0 +1,122 @@
+[
+  {
+    "id": "mod-cyberpunk-2077-performance",
+    "name": "Cyberpunk 2077 Performance Mod",
+    "description": "Оптимизация производительности для Cyberpunk 2077 2.08",
+    "type": "mod",
+    "version_game": "2.08",
+    "author": "PerformanceTeam"
+  },
+  {
+    "id": "mod-cyberpunk-2077-textures",
+    "name": "Cyberpunk 2077 Ultra Textures",
+    "description": "Улучшенные текстуры для Cyberpunk 2077 2.08",
+    "type": "mod",
+    "version_game": "2.08",
+    "author": "TextureTeam"
+  },
+  {
+    "id": "build-elder-scrolls-v6-stable",
+    "name": "Elden Ring Stable Build",
+    "description": "Стабильная сборка для Elden Ring 1.12",
+    "type": "build",
+    "version_game": "1.12",
+    "author": "StableBuilds"
+  },
+  {
+    "id": "mod-zelda-totk-enhanced",
+    "name": "Zelda TOTK Enhanced Mod",
+    "description": "Улучшения для The Legend of Zelda: Tears of the Kingdom 1.23",
+    "type": "mod",
+    "version_game": "1.23",
+    "author": "EnhancedMods"
+  },
+  {
+    "id": "build-starfield-combat",
+    "name": "Starfield Combat Overhaul Build",
+    "description": "Переписанная система боя для Starfield 1.64",
+    "type": "build",
+    "version_game": "1.64",
+    "author": "CombatOverhaul"
+  },
+  {
+    "id": "mod-god-of-war-raider-shaders",
+    "name": "God of War Ragnarok Shaders",
+    "description": "Shaders для God of War: Ragnarök (Reaper's Feather) 1.0",
+    "type": "mod",
+    "version_game": null,
+    "author": "ShaderArtist"
+  },
+  {
+    "id": "mod-hollow-knight-silksong-alpha",
+    "name": "Hollow Knight Silksong Alpha Mod",
+    "description": "Ранняя альфа-версия мода для Hollow Knight: Silksong",
+    "type": "mod",
+    "version_game": null,
+    "author": "SilksongTeam"
+  },
+  {
+    "id": "build-minecraft-legacy-optifine",
+    "name": "Minecraft Legacy OptiFine Build",
+    "description": "OptiFine для Minecraft Legacy 1.24",
+    "type": "build",
+    "version_game": "1.24",
+    "author": "OptiFineTeam"
+  },
+  {
+    "id": "mod-cyberpunk-2077-old",
+    "name": "Cyberpunk 2077 Legacy Mod (Old)",
+    "description": "Устаревший мод несовместимый с Cyberpunk 2077 2.08",
+    "type": "mod",
+    "version_game": "1.6",
+    "author": "LegacyModder"
+  },
+  {
+    "id": "mod-starfield-incompatible",
+    "name": "Incompatible Mod for Starfield",
+    "description": "Мод, несовместимый с Starfield 1.64",
+    "type": "mod",
+    "version_game": "1.0",
+    "author": "OldModder"
+  },
+  {
+    "id": "build-elder-scrolls-v6-incompatible",
+    "name": "Incompatible Elden Ring Build",
+    "description": "Сборка несовместимая с Elden Ring 1.12",
+    "type": "build",
+    "version_game": "1.0",
+    "author": "OldBuilder"
+  },
+  {
+    "id": "mod-zelda-totk-old",
+    "name": "Zelda TOTK Old Mod (Old)",
+    "description": "Устаревший мод несовместимый с Zelda TOTK 1.23",
+    "type": "mod",
+    "version_game": "1.0",
+    "author": "OldModder"
+  },
+  {
+    "id": "build-minecraft-legacy-old",
+    "name": "Minecraft Legacy Old Build",
+    "description": "Устаревшая сборка несовместимая с Minecraft Legacy 1.24",
+    "type": "build",
+    "version_game": "1.0",
+    "author": "OldBuilder"
+  },
+  {
+    "id": "mod-god-of-war-raider-old",
+    "name": "God of War Ragnarok Old Mod (Old)",
+    "description": "Устаревший мод несовместимый с God of War: Ragnarök 1.0",
+    "type": "mod",
+    "version_game": null,
+    "author": "OldModder"
+  },
+  {
+    "id": "build-hollow-knight-silksong-old",
+    "name": "Hollow Knight Silksong Old Build",
+    "description": "Устаревшая сборка несовместимая с Hollow Knight: Silksong",
+    "type": "build",
+    "version_game": null,
+    "author": "OldBuilder"
+  }
+]
