@@ -1,0 +1,967 @@
+#!/usr/bin/env python3
+"""
+Трекер модов Steam Workshop — приложение для Windows 10/11.
+
+Сборки и отдельные моды любых игр Steam Workshop: версия и дата обновления
+игры, рабочие и не обновлённые моды, критически важные моды, ежедневная
+проверка и уведомления Windows. Тёмная и светлая темы.
+
+Данные хранятся в %APPDATA%\\SteamModTracker.
+Параметры: --minimized (запуск свёрнутым), --data ФАЙЛ, --selftest СЕКУНДЫ,
+--theme dark|light (только для проверки).
+"""
+import html
+import json
+import math
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from datetime import datetime
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tracker_core as tb  # noqa: E402
+from tracker_core import notify  # noqa: E402
+
+APP_NAME = "Трекер модов Steam Workshop"
+APP_VERSION = "1.0.0"
+APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "SteamModTracker")
+os.makedirs(APP_DIR, exist_ok=True)
+tb.LOG_PATH = os.path.join(APP_DIR, "app.log")
+DATA_PATH = os.path.join(APP_DIR, "app_data.json")
+PREFS_PATH = os.path.join(APP_DIR, "settings.json")
+STARTUP_LNK = os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu",
+                           "Programs", "Startup", "SteamModTracker.lnk")
+LOCAL = 1          # единственный «пользователь» приложения в данных ядра
+PORT = 47613       # защита от второго запуска
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+NON_BMP = re.compile("[\U00010000-\U0010FFFF️]")
+FONT = "Segoe UI"
+
+STATUS_UI = {"ok": "●  Рабочий", "old": "●  Не обновлён", "bad": "●  Другая версия",
+             "missing": "○  Удалён", "unknown": "○  Нет данных"}
+ORDER = {"bad": 0, "old": 1, "unknown": 2, "missing": 3, "ok": 4}
+FILTERS = [("Все моды", lambda r: True),
+           ("Не обновлённые", lambda r: r[3] in ("old", "bad", "unknown")),
+           ("Рабочие", lambda r: r[3] == "ok"),
+           ("Критически важные", lambda r: r[4] is not None),
+           ("Удалённые или скрытые", lambda r: r[3] == "missing")]
+
+PALETTES = {
+    "dark": {"bg": "#111318", "panel": "#1a1d24", "panel2": "#232833", "hover": "#2c3340",
+             "border": "#2c3340", "fg": "#e7e9ee", "muted": "#8b94a5", "accent": "#4c8dff",
+             "accent_hover": "#6aa0ff", "accent_dark": "#3a76e0", "good": "#3fb950",
+             "warn": "#e3a23b", "bad": "#f0626a", "gray": "#6b7280", "select": "#27406b",
+             "select_fg": "#ffffff", "entry": "#14171d", "row_alt": "#1e222a"},
+    "light": {"bg": "#eef1f5", "panel": "#ffffff", "panel2": "#f1f3f7", "hover": "#e4e8ef",
+              "border": "#d5dbe3", "fg": "#1d2330", "muted": "#5f6b7d", "accent": "#2f6fed",
+              "accent_hover": "#4a82f0", "accent_dark": "#245ed1", "good": "#1a7f37",
+              "warn": "#a36100", "bad": "#cf222e", "gray": "#8c959f", "select": "#d6e4ff",
+              "select_fg": "#1d2330", "entry": "#ffffff", "row_alt": "#f7f9fb"},
+}
+
+
+def plain(text):
+    """HTML-разметка сообщений ядра -> обычный текст без эмодзи, которые не умеет Tk."""
+    text = html.unescape(re.sub(r"<[^>]+>", "", text))
+    text = NON_BMP.sub("", text)
+    return re.sub(r"\n{2,}", "\n", text).strip()
+
+
+def resource(name):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+def load_prefs():
+    try:
+        with open(PREFS_PATH, encoding="utf-8") as f:
+            p = json.load(f)
+    except Exception:
+        p = {}
+    if p.get("theme") not in PALETTES:
+        p["theme"] = "dark"   # тёмная тема по умолчанию
+    return p
+
+
+def save_prefs(p):
+    try:
+        with open(PREFS_PATH, "w", encoding="utf-8") as f:
+            json.dump(p, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        tb.log(f"Не удалось сохранить настройки: {e}")
+
+
+def set_titlebar(win, dark):
+    """Тёмный или светлый заголовок окна Windows 10/11."""
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):  # 20 — Windows 11 и новые 10, 19 — ранние сборки Windows 10
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), 4) == 0:
+                break
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ работа в фоне
+
+class Worker(threading.Thread):
+    """Вся работа с сетью и данными — в одном фоновом потоке, окно не зависает."""
+
+    def __init__(self, out):
+        super().__init__(daemon=True)
+        self.out = out
+        self.cmds = queue.Queue()
+        self.bot = None
+        self.last_pub = 0
+        self.deps_seen = -1
+
+    def post(self, *msg):
+        self.out.put(msg)
+
+    def run(self):
+        try:
+            self.init()
+        except Exception as e:
+            tb.log(f"Ошибка запуска: {e}")
+            self.post("fatal", str(e))
+            return
+        while True:
+            try:
+                cmd = self.cmds.get(timeout=1)
+            except queue.Empty:
+                cmd = None
+            try:
+                if cmd:
+                    self.do(*cmd)
+                self.periodic()
+            except Exception as e:
+                tb.log(f"Ошибка: {e}")
+                if cmd:
+                    self.post("error", str(e))
+                self.post("idle")
+
+    def init(self):
+        self.post("busy", "Загружаю данные…")
+        # "collection": "" — новый пользователь начинает с пустого списка, без сборки по умолчанию
+        cfg = {**tb.DEFAULT_CONFIG, "collection": "", "max_items": 50}
+        self.bot = b = tb.Tracker(cfg, DATA_PATH)
+        st = b.data.setdefault("app", {})
+        st.setdefault("notify", True)
+        st.setdefault("threshold", 0.5)
+        cfg["version_threshold"] = st["threshold"]
+        b.data.setdefault("app_events", [])
+        if str(LOCAL) not in b.data["users"]:
+            b.register(LOCAL)
+            self.event("Добро пожаловать! Добавьте сборку или мод кнопкой «＋ Добавить сборку или мод».")
+        b.save()
+        self.publish()
+        self.post("idle")
+
+    def event(self, text, toast=False):
+        t = plain(text)
+        ev = self.bot.data["app_events"]
+        ev.append({"t": datetime.now().strftime("%d.%m.%Y %H:%M"), "text": t})
+        del ev[:-300]
+        if toast and self.bot.data["app"].get("notify", True):
+            lines = t.split("\n")
+            try:
+                notify(lines[0][:63], "\n".join(lines[1:])[:250] or lines[0])
+            except Exception as e:
+                tb.log(f"Уведомление Windows: {e}")
+
+    def flush(self):
+        p, got = self.bot.data["pending"], False
+        while p:
+            chat, text = p.pop(0)
+            if chat == LOCAL:
+                self.event(text, toast=True)
+                got = True
+        if got:
+            self.bot.save()
+        return got
+
+    def periodic(self):
+        b, changed = self.bot, False
+        if b.data["users"][str(LOCAL)]["items"] and b.daily_due():
+            self.post("busy", "Ежедневная проверка сборок…")
+            b.daily()
+            changed = True
+            self.post("idle")
+        before = b.games_next
+        b.check_games()
+        changed |= b.games_next != before
+        b.deps_step()
+        known = sum(1 for d in b.data["deps"].values() if "req" in d)
+        if known != self.deps_seen and time.time() - self.last_pub > 10:
+            changed = True
+        changed |= self.flush()
+        if changed:
+            self.publish()
+
+    def do(self, cmd, arg=None):
+        b = self.bot
+        u = b.data["users"][str(LOCAL)]
+        if cmd == "add":
+            iid = tb.parse_id(arg or "")
+            if not iid:
+                raise ValueError("Не вижу ссылки на Steam Workshop.\nНужна ссылка вида\n"
+                                 f"{tb.WORKSHOP}?id=3844920553")
+            self.post("busy", "Смотрю, что это…")
+            res = b.track(LOCAL, iid)
+            if res.startswith("Можно отслеживать"):
+                raise ValueError(plain(res))
+            self.event(f"Отслеживается: {b.data['items'][iid]['title']}")
+            self.post("select", iid)
+        elif cmd == "remove" and arg in u["items"]:
+            title = b.data["items"][arg]["title"]
+            u["items"].remove(arg)
+            b.gc_items()
+            self.event(f"Больше не отслеживается: {title}")
+        elif cmd == "select" and arg in u["items"]:
+            u["active"] = arg
+        elif cmd == "check":
+            ids = list(u["items"]) if arg is None else [arg]
+            for n, iid in enumerate(ids, 1):
+                title = b.data["items"][iid].get("title") or iid
+                self.post("busy", f"Проверяю {n} из {len(ids)}: {title}")
+                report, msgs = b.check_item(iid)
+                for t in msgs:
+                    self.event(t)
+                if not msgs:
+                    self.event(report)
+                b.save()
+        elif cmd == "settings":
+            arg = dict(arg)
+            if arg.get("check_time"):
+                b.data["check_time"] = arg.pop("check_time")
+            b.data["app"].update(arg)
+            b.cfg["version_threshold"] = b.data["app"]["threshold"]
+        b.save()
+        self.publish()
+        self.post("idle")
+
+    def publish(self):
+        b = self.bot
+        items = []
+        for iid in b.data["users"][str(LOCAL)]["items"]:
+            if iid not in b.data["items"]:
+                continue
+            it = b.ensure_info(iid)
+            g = b.game(it.get("app"))
+            coll = it["kind"] == "collection"
+            c = b.counts(it, g)
+            crit = b.critical(iid) if coll else {}
+            known, total = b.deps_coverage(iid) if coll else (0, 0)
+            mods = [(fid, m.get("title") or fid, m.get("updated") or 0, tb.mod_status(m, g),
+                     crit[fid] if fid in crit else None) for fid, m in it["mods"].items()]
+            items.append({
+                "id": iid, "title": it.get("title") or iid, "kind": it["kind"],
+                "game": tb.release_label(g), "game_name": g.get("name") or "",
+                "game_updated": g.get("updated") or 0, "version": tb.version_name(g),
+                "counts": c, "ready": b.ready(c), "crit": crit,
+                "crit_pending": [f for f in crit if tb.mod_status(it["mods"][f], g) != "ok"],
+                "known": known, "total": total, "mods": mods, "last_check": it.get("last_check")})
+        self.deps_seen = sum(1 for d in b.data["deps"].values() if "req" in d)
+        self.last_pub = time.time()
+        self.post("snap", {
+            "items": items, "active": b.active(LOCAL), "next": b.next_check(),
+            "check_time": "{:02d}:{:02d}".format(*b.check_time()),
+            "threshold": float(b.cfg["version_threshold"]),
+            "notify": b.data["app"].get("notify", True),
+            "events": list(b.data["app_events"][-150:])})
+
+
+# ------------------------------------------------------------------ автозапуск
+
+def launch_target():
+    if getattr(sys, "frozen", False):
+        return sys.executable, "--minimized", os.path.dirname(sys.executable)
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    script = os.path.abspath(__file__)
+    return (pyw if os.path.exists(pyw) else sys.executable), f'"{script}" --minimized', os.path.dirname(script)
+
+
+def set_autostart(on):
+    if not on:
+        if os.path.exists(STARTUP_LNK):
+            os.remove(STARTUP_LNK)
+        return
+    target, args, workdir = launch_target()
+    ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:SMT_L);"
+          "$s.TargetPath=$env:SMT_T;$s.Arguments=$env:SMT_A;$s.WorkingDirectory=$env:SMT_W;"
+          "$s.WindowStyle=7;$s.Save()")
+    env = dict(os.environ, SMT_L=STARTUP_LNK, SMT_T=target, SMT_A=args, SMT_W=workdir)
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=env, check=True,
+                   timeout=30, creationflags=NO_WINDOW, capture_output=True)
+
+
+# ------------------------------------------------------------------ окно
+
+class App:
+    def __init__(self, root, minimized=False, theme=None):
+        self.root = root
+        self.q = queue.Queue()
+        self.worker = Worker(self.q)
+        self.snap = None
+        self.sel = None
+        self.sort = ("status", False)
+        self.mods_sig = None
+        self.events_sig = None
+        self.prefs = load_prefs()
+        if theme in PALETTES:
+            self.prefs["theme"] = theme
+        self.p = PALETTES[self.prefs["theme"]]
+        self.style = ttk.Style()
+        self.style.theme_use("clam")
+        root.title(f"{APP_NAME} {APP_VERSION}")
+        root.geometry("1260x800")
+        root.minsize(1000, 640)
+        try:
+            self.icon = tk.PhotoImage(file=resource("icon.png"))
+            root.iconphoto(True, self.icon)
+        except Exception:
+            pass
+        self.build()
+        self.apply_theme(self.prefs["theme"], save=False)
+        root.after(30, lambda: set_titlebar(root, self.prefs["theme"] == "dark"))
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.worker.start()
+        root.after(150, self.poll)
+        if minimized:
+            root.iconify()
+
+    # ----- темы
+    def toggle_theme(self):
+        self.apply_theme("light" if self.prefs["theme"] == "dark" else "dark")
+
+    def apply_theme(self, mode, save=True):
+        p = self.p = PALETTES[mode]
+        self.prefs["theme"] = mode
+        if save:
+            save_prefs(self.prefs)
+        s, F = self.style, FONT
+        self.root.configure(background=p["bg"])
+        s.configure(".", background=p["bg"], foreground=p["fg"], fieldbackground=p["entry"],
+                    bordercolor=p["border"], lightcolor=p["border"], darkcolor=p["border"],
+                    troughcolor=p["panel2"], focuscolor=p["accent"], selectbackground=p["select"],
+                    selectforeground=p["select_fg"], insertcolor=p["fg"], font=(F, 10))
+        s.configure("TFrame", background=p["bg"])
+        s.configure("Card.TFrame", background=p["panel"])
+        s.configure("Tile.TFrame", background=p["panel2"])
+        s.configure("TLabel", background=p["bg"], foreground=p["fg"])
+        s.configure("Muted.TLabel", background=p["bg"], foreground=p["muted"], font=(F, 9))
+        for name, bg in (("Card", p["panel"]), ("Tile", p["panel2"])):
+            s.configure(f"{name}.TLabel", background=bg, foreground=p["fg"])
+            s.configure(f"Muted.{name}.TLabel", background=bg, foreground=p["muted"], font=(F, 9))
+        s.configure("App.Card.TLabel", background=p["panel"], foreground=p["fg"], font=(F, 14, "bold"))
+        s.configure("Logo.Card.TLabel", background=p["panel"], foreground=p["accent"], font=(F, 18, "bold"))
+        s.configure("Title.Card.TLabel", background=p["panel"], foreground=p["fg"], font=(F, 16, "bold"))
+        s.configure("Section.Card.TLabel", background=p["panel"], foreground=p["fg"], font=(F, 11, "bold"))
+        s.configure("Good.Card.TLabel", background=p["panel"], foreground=p["good"], font=(F, 10, "bold"))
+        s.configure("Warn.Card.TLabel", background=p["panel"], foreground=p["warn"], font=(F, 10, "bold"))
+        for key in ("good", "warn", "bad", "accent"):
+            s.configure(f"Big{key}.Tile.TLabel", background=p["panel2"], foreground=p[key], font=(F, 20, "bold"))
+        s.configure("TButton", background=p["panel2"], foreground=p["fg"], bordercolor=p["border"],
+                    lightcolor=p["panel2"], darkcolor=p["panel2"], padding=(14, 7), relief="flat", font=(F, 10))
+        s.map("TButton", background=[("pressed", p["border"]), ("active", p["hover"])],
+              lightcolor=[("active", p["hover"])], darkcolor=[("active", p["hover"])],
+              foreground=[("disabled", p["muted"])])
+        s.configure("Accent.TButton", background=p["accent"], foreground="#ffffff", lightcolor=p["accent"],
+                    darkcolor=p["accent"], bordercolor=p["accent"], font=(F, 10, "bold"))
+        s.map("Accent.TButton", background=[("pressed", p["accent_dark"]), ("active", p["accent_hover"])],
+              lightcolor=[("active", p["accent_hover"])], darkcolor=[("active", p["accent_hover"])])
+        s.configure("Ghost.TButton", background=p["panel"], lightcolor=p["panel"], darkcolor=p["panel"],
+                    bordercolor=p["panel"], padding=(10, 6))
+        s.map("Ghost.TButton", background=[("active", p["panel2"])],
+              lightcolor=[("active", p["panel2"])], darkcolor=[("active", p["panel2"])])
+        s.configure("Treeview", background=p["panel"], fieldbackground=p["panel"], foreground=p["fg"],
+                    bordercolor=p["panel"], lightcolor=p["panel"], darkcolor=p["panel"], rowheight=30, font=(F, 10))
+        s.map("Treeview", background=[("selected", p["select"])], foreground=[("selected", p["select_fg"])])
+        s.configure("Treeview.Heading", background=p["panel2"], foreground=p["muted"], bordercolor=p["panel2"],
+                    lightcolor=p["panel2"], darkcolor=p["panel2"], relief="flat", font=(F, 9, "bold"), padding=(8, 6))
+        s.map("Treeview.Heading", background=[("active", p["hover"])])
+        s.configure("Vertical.TScrollbar", background=p["panel2"], troughcolor=p["panel"], bordercolor=p["panel"],
+                    lightcolor=p["panel2"], darkcolor=p["panel2"], arrowcolor=p["muted"], gripcount=0)
+        s.map("Vertical.TScrollbar", background=[("active", p["hover"])])
+        for name, color in (("Horizontal.TProgressbar", p["accent"]), ("Good.Horizontal.TProgressbar", p["good"])):
+            s.configure(name, troughcolor=p["panel2"], background=color, bordercolor=p["panel2"],
+                        lightcolor=color, darkcolor=color, thickness=10)
+        for w in ("TEntry", "TCombobox", "TSpinbox"):
+            s.configure(w, fieldbackground=p["entry"], foreground=p["fg"], background=p["panel2"],
+                        bordercolor=p["border"], lightcolor=p["border"], darkcolor=p["border"],
+                        arrowcolor=p["muted"], insertcolor=p["fg"], padding=5)
+            s.map(w, bordercolor=[("focus", p["accent"])], lightcolor=[("focus", p["accent"])])
+        s.map("TCombobox", fieldbackground=[("readonly", p["entry"])], foreground=[("readonly", p["fg"])],
+              selectbackground=[("readonly", p["entry"])], selectforeground=[("readonly", p["fg"])])
+        for w in ("TCheckbutton", "TRadiobutton"):
+            s.configure(w, background=p["panel"], foreground=p["fg"], indicatorbackground=p["entry"],
+                        indicatorforeground=p["accent"], upperbordercolor=p["border"], lowerbordercolor=p["border"])
+            s.map(w, background=[("active", p["panel"])],
+                  indicatorbackground=[("selected", p["entry"]), ("pressed", p["panel2"])])
+        s.configure("TPanedwindow", background=p["bg"])
+        s.configure("Sash", sashthickness=12, gripcount=0, background=p["bg"], lightcolor=p["bg"], bordercolor=p["bg"])
+        for opt, val in (("background", p["entry"]), ("foreground", p["fg"]),
+                         ("selectBackground", p["select"]), ("selectForeground", p["select_fg"])):
+            self.root.option_add(f"*TCombobox*Listbox.{opt}", val)
+        self.log.configure(background=p["panel"], foreground=p["fg"], insertbackground=p["fg"],
+                           selectbackground=p["select"])
+        self.log.tag_configure("time", foreground=p["muted"])
+        for tv in (self.mods_tv, self.items_tv):
+            tv.tag_configure("alt", background=p["row_alt"])
+        for st, color in (("ok", p["good"]), ("old", p["warn"]), ("bad", p["bad"]),
+                          ("missing", p["gray"]), ("unknown", p["muted"])):
+            self.mods_tv.tag_configure(st, foreground=color)
+        self.theme_btn.configure(text="☀  Светлая тема" if mode == "dark" else "☾  Тёмная тема")
+        set_titlebar(self.root, mode == "dark")
+        for w in self.root.winfo_children():
+            if isinstance(w, tk.Toplevel):
+                w.configure(background=p["panel"])
+                set_titlebar(w, mode == "dark")
+
+    # ----- построение интерфейса
+    def build(self):
+        root = self.root
+        outer = ttk.Frame(root, padding=14)
+        outer.pack(fill="both", expand=True)
+
+        head = ttk.Frame(outer, style="Card.TFrame", padding=(16, 10))
+        head.pack(fill="x")
+        ttk.Label(head, text="◆", style="Logo.Card.TLabel").pack(side="left", padx=(0, 10))
+        ttk.Label(head, text=APP_NAME, style="App.Card.TLabel").pack(side="left")
+        ttk.Button(head, text="⚙  Настройки", style="Ghost.TButton", command=self.settings).pack(side="right")
+        self.theme_btn = ttk.Button(head, style="Ghost.TButton", command=self.toggle_theme)
+        self.theme_btn.pack(side="right", padx=(0, 4))
+        self.v_next = tk.StringVar()
+        ttk.Label(head, textvariable=self.v_next, style="Muted.Card.TLabel").pack(side="right", padx=16)
+
+        bar = ttk.Frame(outer, padding=(0, 12))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="＋  Добавить сборку или мод", style="Accent.TButton", command=self.add).pack(side="left")
+        ttk.Button(bar, text="Проверить выбранную", command=lambda: self.check(self.sel)).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Проверить всё", command=lambda: self.check(None)).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="✕  Удалить", command=self.remove).pack(side="left", padx=(8, 0))
+
+        status = ttk.Frame(outer, padding=(2, 8, 0, 0))
+        status.pack(side="bottom", fill="x")
+        self.v_status = tk.StringVar(value="Запуск…")
+        ttk.Label(status, textvariable=self.v_status, style="Muted.TLabel").pack(side="left")
+        self.busy_pb = ttk.Progressbar(status, mode="indeterminate", length=160)
+
+        logc = ttk.Frame(outer, style="Card.TFrame", padding=(14, 10))
+        logc.pack(side="bottom", fill="x", pady=(12, 0))
+        ttk.Label(logc, text="Журнал событий", style="Section.Card.TLabel").pack(anchor="w", pady=(0, 6))
+        lf = ttk.Frame(logc, style="Card.TFrame")
+        lf.pack(fill="both", expand=True)
+        self.log = tk.Text(lf, height=4, wrap="word", font=(FONT, 9), state="disabled", relief="flat",
+                           borderwidth=0, highlightthickness=0, padx=4, pady=2)
+        lsb = ttk.Scrollbar(lf, orient="vertical", command=self.log.yview)
+        self.log.configure(yscrollcommand=lsb.set)
+        lsb.pack(side="right", fill="y")
+        self.log.pack(fill="both", expand=True)
+
+        pane = ttk.PanedWindow(outer, orient="horizontal")
+        pane.pack(fill="both", expand=True)
+
+        left = ttk.Frame(pane, style="Card.TFrame", padding=12)
+        ttk.Label(left, text="Мои сборки и моды", style="Section.Card.TLabel").pack(anchor="w", pady=(0, 8))
+        lbox = ttk.Frame(left, style="Card.TFrame")
+        lbox.pack(fill="both", expand=True)
+        self.items_tv = ttk.Treeview(lbox, show="tree", selectmode="browse")
+        self.items_tv.column("#0", width=250)
+        isb = ttk.Scrollbar(lbox, orient="vertical", command=self.items_tv.yview)
+        self.items_tv.configure(yscrollcommand=isb.set)
+        isb.pack(side="right", fill="y")
+        self.items_tv.pack(fill="both", expand=True)
+        self.items_tv.bind("<<TreeviewSelect>>", self.on_item_select)
+        self.items_tv.bind("<Button-3>", self.items_menu)
+        ttk.Label(left, text="Правый клик — открыть в Steam, проверить, удалить",
+                  style="Muted.Card.TLabel", wraplength=240).pack(anchor="w", pady=(8, 0))
+        pane.add(left, weight=1)
+
+        right = ttk.Frame(pane, padding=(0, 0, 0, 0))
+        pane.add(right, weight=4)
+
+        card = ttk.Frame(right, style="Card.TFrame", padding=(18, 14))
+        card.pack(fill="x")
+        self.v_title, self.v_game, self.v_verdict = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.v_crit, self.v_last = tk.StringVar(), tk.StringVar()
+        ttk.Label(card, textvariable=self.v_title, style="Title.Card.TLabel", wraplength=820).pack(anchor="w")
+        ttk.Label(card, textvariable=self.v_game, style="Muted.Card.TLabel", wraplength=820).pack(anchor="w", pady=(4, 0))
+        tiles = ttk.Frame(card, style="Card.TFrame")
+        tiles.pack(fill="x", pady=(12, 10))
+        self.tiles, self.tile_caps = {}, {}
+        specs = (("ok", "рабочих модов", "good"), ("old", "не обновлены", "warn"),
+                 ("crit", "критически важных не обновлено", "bad"), ("pct", "готовность", "accent"))
+        for n, (key, cap, color) in enumerate(specs):
+            t = ttk.Frame(tiles, style="Tile.TFrame", padding=(14, 10))
+            t.pack(side="left", fill="x", expand=True, padx=(0, 0 if n == len(specs) - 1 else 10))
+            v, c = tk.StringVar(value="—"), tk.StringVar(value=cap)
+            ttk.Label(t, textvariable=v, style=f"Big{color}.Tile.TLabel").pack(anchor="w")
+            ttk.Label(t, textvariable=c, style="Muted.Tile.TLabel").pack(anchor="w")
+            self.tiles[key], self.tile_caps[key] = v, c
+        self.work_pb = ttk.Progressbar(card, maximum=100)
+        self.work_pb.pack(fill="x", pady=(0, 10))
+        self.verdict = ttk.Label(card, textvariable=self.v_verdict, style="Warn.Card.TLabel", wraplength=820)
+        self.verdict.pack(anchor="w")
+        ttk.Label(card, textvariable=self.v_crit, style="Muted.Card.TLabel").pack(anchor="w", pady=(4, 0))
+        ttk.Label(card, textvariable=self.v_last, style="Muted.Card.TLabel").pack(anchor="w")
+
+        mc = ttk.Frame(right, style="Card.TFrame", padding=(14, 12))
+        mc.pack(fill="both", expand=True, pady=(12, 0))
+        flt = ttk.Frame(mc, style="Card.TFrame")
+        flt.pack(fill="x", pady=(0, 8))
+        ttk.Label(flt, text="Моды", style="Section.Card.TLabel").pack(side="left", padx=(0, 16))
+        self.v_filter = tk.StringVar(value=FILTERS[0][0])
+        cb = ttk.Combobox(flt, textvariable=self.v_filter, values=[f[0] for f in FILTERS],
+                          state="readonly", width=22)
+        cb.pack(side="left", padx=(0, 12))
+        cb.bind("<<ComboboxSelected>>", lambda e: self.render_mods(force=True))
+        ttk.Label(flt, text="Поиск", style="Muted.Card.TLabel").pack(side="left", padx=(0, 6))
+        self.v_search = tk.StringVar()
+        self.v_search.trace_add("write", lambda *a: self.render_mods(force=True))
+        ttk.Entry(flt, textvariable=self.v_search, width=28).pack(side="left")
+        self.v_shown = tk.StringVar()
+        ttk.Label(flt, textvariable=self.v_shown, style="Muted.Card.TLabel").pack(side="right")
+
+        box = ttk.Frame(mc, style="Card.TFrame")
+        box.pack(fill="both", expand=True)
+        cols = {"status": ("СОСТОЯНИЕ", 150, "w"), "title": ("МОД", 340, "w"),
+                "updated": ("ОБНОВЛЁН", 140, "center"), "crit": ("КРИТИЧЕСКИ ВАЖНЫЙ", 180, "w")}
+        self.col_titles = {k: v[0] for k, v in cols.items()}
+        self.mods_tv = ttk.Treeview(box, columns=list(cols), show="headings", selectmode="browse")
+        for key, (text, width, anchor) in cols.items():
+            self.mods_tv.heading(key, text=text, command=lambda k=key: self.sort_by(k))
+            self.mods_tv.column(key, width=width, anchor=anchor, stretch=(key == "title"))
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.mods_tv.yview)
+        self.mods_tv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.mods_tv.pack(fill="both", expand=True)
+        self.mods_tv.bind("<Double-1>", lambda e: self.open_mod(changelog=False))
+        self.mods_tv.bind("<Button-3>", self.mods_menu)
+
+    # ----- обмен с фоновым потоком
+    def poll(self):
+        try:
+            while True:
+                kind, *a = self.q.get_nowait()
+                if kind == "snap":
+                    self.snap = a[0]
+                    self.render()
+                elif kind == "busy":
+                    self.set_busy(a[0])
+                elif kind == "idle":
+                    self.set_busy(None)
+                elif kind == "select":
+                    self.sel = a[0]
+                elif kind in ("error", "fatal"):
+                    self.set_busy(None)
+                    text = a[0] if kind == "error" else f"Не удалось запустить проверку:\n{a[0]}"
+                    messagebox.showerror(APP_NAME, text, parent=self.root)
+                elif kind == "show":
+                    self.root.deiconify()
+                    self.root.lift()
+                    self.root.focus_force()
+        except queue.Empty:
+            pass
+        self.root.after(200, self.poll)
+
+    def send(self, *cmd):
+        self.worker.cmds.put(cmd)
+
+    def set_busy(self, text):
+        if text:
+            self.v_status.set(text)
+            if not self.busy_pb.winfo_ismapped():
+                self.busy_pb.pack(side="left", padx=10)
+                self.busy_pb.start(12)
+        else:
+            self.busy_pb.stop()
+            self.busy_pb.pack_forget()
+            self.v_status.set("Готово · обновления проверяются в фоне, пока приложение открыто или свёрнуто")
+
+    # ----- отрисовка
+    def current(self):
+        if not self.snap:
+            return None
+        return next((it for it in self.snap["items"] if it["id"] == self.sel), None)
+
+    def render(self):
+        s = self.snap
+        ids = [it["id"] for it in s["items"]]
+        if self.sel not in ids:
+            self.sel = s["active"] if s["active"] in ids else (ids[0] if ids else None)
+        self.items_tv.delete(*self.items_tv.get_children())
+        for n, it in enumerate(s["items"]):
+            coll = it["kind"] == "collection"
+            alive = sum(1 for m in it["mods"] if m[3] != "missing")
+            label = f"{'▣' if coll else '◇'}  {NON_BMP.sub('', it['title'])}"
+            label += f"   ·   {alive}" if coll else "   ·   мод"
+            self.items_tv.insert("", "end", iid=it["id"], text=label, tags=("alt",) if n % 2 else ())
+        if self.sel:
+            self.items_tv.selection_set(self.sel)
+            self.items_tv.see(self.sel)
+        self.v_next.set(f"Проверка каждый день в {s['check_time']}  ·  следующая {s['next']:%d.%m %H:%M}"
+                        if ids else "")
+        self.render_detail()
+        self.render_events()
+
+    def set_tiles(self, values, caps=None):
+        for k, v in values.items():
+            self.tiles[k].set(v)
+        for k, c in (caps or {}).items():
+            self.tile_caps[k].set(c)
+
+    def render_detail(self):
+        it = self.current()
+        default_caps = {"ok": "рабочих модов", "old": "не обновлены",
+                        "crit": "критически важных не обновлено", "pct": "готовность"}
+        if not it:
+            self.v_title.set("Добро пожаловать!")
+            self.v_game.set("Здесь пока пусто. Нажмите «＋ Добавить сборку или мод» и вставьте ссылку "
+                            "на сборку или отдельный мод Steam Workshop — игра, состав сборки, даты "
+                            "обновлений и совместимость модов определятся сами.")
+            self.set_tiles(dict.fromkeys(self.tiles, "—"), default_caps)
+            for v in (self.v_verdict, self.v_crit, self.v_last):
+                v.set("")
+            self.work_pb["value"] = 0
+            self.render_mods(force=True)
+            return
+        c = it["counts"]
+        avail = c["ok"] + c["old"] + c["bad"]
+        pct = c["ok"] * 100 // avail if avail else 0
+        coll = it["kind"] == "collection"
+        self.v_title.set(NON_BMP.sub("", it["title"]))
+        upd = (f"обновление игры {tb.fmt(it['game_updated'])}" if it["game_updated"]
+               else "дата обновления игры неизвестна")
+        kind = "Сборка" if coll else "Мод"
+        self.v_game.set(f"{kind}  ·  {it['game']}  ·  {upd}"
+                        + (f"  ·  удалены или скрыты: {c['missing']}" if c["missing"] else ""))
+        if coll:
+            crit = str(len(it["crit_pending"])) if it["crit"] else "0"
+            self.set_tiles({"ok": f"{c['ok']} / {avail}", "old": str(c["old"] + c["bad"]),
+                            "crit": crit, "pct": f"{pct}%"}, default_caps)
+        else:
+            st = it["mods"][0][3] if it["mods"] else "unknown"
+            pct = 100 if st == "ok" else 0
+            self.set_tiles({"ok": "да" if st == "ok" else "нет", "old": tb.fmt(it["mods"][0][2]) if it["mods"] else "—",
+                            "crit": "—", "pct": f"{pct}%"},
+                           {"ok": "мод рабочий", "old": "последнее обновление мода", "crit": "только для сборок",
+                            "pct": "готовность"})
+        self.work_pb["value"] = pct
+        self.work_pb.configure(style="Good.Horizontal.TProgressbar" if it["ready"] else "Horizontal.TProgressbar")
+        thr = self.snap["threshold"]
+        if not it["game_updated"]:
+            text, style = "Не удалось узнать дату обновления игры — совместимость не определена.", "Warn.Card.TLabel"
+        elif it["ready"]:
+            text, style = f"✔  {'Сборка работает' if coll else 'Мод работает'} на версии {it['version']}", "Good.Card.TLabel"
+        elif coll:
+            need = math.ceil(thr * avail) - c["ok"]
+            text, style = (f"Для перехода на версию {it['version']} нужно {int(thr * 100)}% рабочих модов — "
+                           f"осталось ещё {need}"), "Warn.Card.TLabel"
+        else:
+            text, style = "Мод ещё не обновлён после последнего обновления игры.", "Warn.Card.TLabel"
+        self.v_verdict.set(text)
+        self.verdict.configure(style=style)
+        if coll:
+            crit = (f"★  Критически важных модов: {len(it['crit'])}, не обновлены: {len(it['crit_pending'])}"
+                    if it["crit"] else "★  Критически важных модов пока не найдено")
+            if it["known"] < it["total"]:
+                crit += f"   ·   зависимости проверены у {it['known']} из {it['total']}"
+            self.v_crit.set(crit)
+        else:
+            self.v_crit.set("")
+        self.v_last.set(f"Последняя проверка: {it['last_check'] or '—'}")
+        self.render_mods()
+
+    def render_mods(self, force=False):
+        it = self.current()
+        rows = it["mods"] if it else []
+        flt = dict(FILTERS)[self.v_filter.get()]
+        q = self.v_search.get().strip().lower()
+        rows = [r for r in rows if flt(r) and (not q or q in r[1].lower())]
+        key, rev = self.sort
+        keys = {"status": lambda r: (ORDER[r[3]], -r[2]), "title": lambda r: r[1].lower(),
+                "updated": lambda r: r[2], "crit": lambda r: (r[4] is None, -(r[4] or 0))}
+        rows.sort(key=keys[key], reverse=rev)
+        sig = (self.sel, key, rev, self.v_filter.get(), q, tuple(rows))
+        if sig == self.mods_sig and not force:
+            return
+        self.mods_sig = sig
+        tv = self.mods_tv
+        top, sel = tv.yview()[0], tv.selection()
+        tv.delete(*tv.get_children())
+        for n, (fid, title, updated, st, crit) in enumerate(rows):
+            ctext = "" if crit is None else (f"★  нужен модам: {crit}" if crit else "★  библиотека")
+            tags = (st, "alt") if n % 2 else (st,)
+            tv.insert("", "end", iid=fid, values=(STATUS_UI[st], NON_BMP.sub("", title),
+                                                   tb.fmt(updated), ctext), tags=tags)
+        if sel and tv.exists(sel[0]):
+            tv.selection_set(sel[0])
+        tv.yview_moveto(top)
+        total = len(it["mods"]) if it else 0
+        self.v_shown.set(f"Показано {len(rows)} из {total}" if it else "")
+        for k, text in self.col_titles.items():
+            tv.heading(k, text=text + ((" ▼" if rev else " ▲") if k == key else ""))
+
+    def render_events(self):
+        ev = self.snap["events"]
+        sig = (len(ev), ev[-1]["t"] + ev[-1]["text"] if ev else "")
+        if sig == self.events_sig:
+            return
+        self.events_sig = sig
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        for e in ev:
+            self.log.insert("end", f"{e['t']}   ", "time")
+            self.log.insert("end", e["text"].replace("\n", "\n                     ") + "\n")
+        self.log.configure(state="disabled")
+        self.log.see("end")
+
+    def sort_by(self, key):
+        cur, rev = self.sort
+        self.sort = (key, not rev if cur == key else False)
+        self.render_mods(force=True)
+
+    # ----- действия
+    def on_item_select(self, _e=None):
+        sel = self.items_tv.selection()
+        if sel and sel[0] != self.sel:
+            self.sel = sel[0]
+            self.send("select", self.sel)
+            self.render_detail()
+
+    def dialog(self, title):
+        w = tk.Toplevel(self.root)
+        w.withdraw()
+        w.title(title)
+        w.transient(self.root)
+        w.resizable(False, False)
+        w.configure(background=self.p["panel"])
+        f = ttk.Frame(w, style="Card.TFrame", padding=22)
+        f.pack(fill="both", expand=True)
+        w.bind("<Escape>", lambda e: w.destroy())
+        return w, f
+
+    def show_dialog(self, w):
+        w.update_idletasks()
+        r = self.root
+        x = r.winfo_rootx() + (r.winfo_width() - w.winfo_reqwidth()) // 2
+        y = r.winfo_rooty() + (r.winfo_height() - w.winfo_reqheight()) // 3
+        w.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        w.deiconify()
+        set_titlebar(w, self.prefs["theme"] == "dark")
+        w.grab_set()
+
+    def add(self):
+        initial = ""
+        try:
+            clip = self.root.clipboard_get()
+            if tb.parse_id(clip) and len(clip) < 300:
+                initial = clip.strip()
+        except tk.TclError:
+            pass
+        w, f = self.dialog("Добавить сборку или мод")
+        ttk.Label(f, text="Добавить сборку или мод", style="Title.Card.TLabel").pack(anchor="w")
+        ttk.Label(f, text="Вставьте ссылку на сборку или отдельный мод Steam Workshop.\n"
+                          "Игра, состав сборки и совместимость модов определятся сами.",
+                  style="Muted.Card.TLabel", justify="left").pack(anchor="w", pady=(6, 14))
+        v = tk.StringVar(value=initial)
+        e = ttk.Entry(f, textvariable=v, width=70)
+        e.pack(fill="x")
+        ttk.Label(f, text=f"Например: {tb.WORKSHOP}?id=3844920553",
+                  style="Muted.Card.TLabel").pack(anchor="w", pady=(6, 0))
+
+        def ok(*_):
+            link = v.get().strip()
+            if not tb.parse_id(link):
+                messagebox.showerror("Добавить", "Не вижу здесь ссылки на Steam Workshop.", parent=w)
+                return
+            self.send("add", link)
+            w.destroy()
+
+        btns = ttk.Frame(f, style="Card.TFrame")
+        btns.pack(fill="x", pady=(18, 0))
+        ttk.Button(btns, text="Отмена", command=w.destroy).pack(side="right")
+        ttk.Button(btns, text="Добавить", style="Accent.TButton", command=ok).pack(side="right", padx=(0, 8))
+        e.bind("<Return>", ok)
+        self.show_dialog(w)
+        e.focus_set()
+        e.select_range(0, "end")
+
+    def check(self, iid):
+        if not (self.snap and self.snap["items"]) or (iid is not None and not self.current()):
+            return
+        self.send("check", iid)
+
+    def remove(self):
+        it = self.current()
+        if it and messagebox.askyesno(APP_NAME, f"Перестать отслеживать «{it['title']}»?", parent=self.root):
+            self.send("remove", it["id"])
+
+    def open_mod(self, changelog):
+        sel = self.mods_tv.selection()
+        if sel:
+            webbrowser.open(f"{tb.WORKSHOP}changelog/{sel[0]}" if changelog else f"{tb.WORKSHOP}?id={sel[0]}")
+
+    def popup(self, e, entries):
+        p = self.p
+        m = tk.Menu(self.root, tearoff=0, background=p["panel2"], foreground=p["fg"], borderwidth=0,
+                    activebackground=p["select"], activeforeground=p["select_fg"], font=(FONT, 10))
+        for label, cmd in entries:
+            if label is None:
+                m.add_separator()
+            else:
+                m.add_command(label=label, command=cmd)
+        m.tk_popup(e.x_root, e.y_root)
+
+    def mods_menu(self, e):
+        row = self.mods_tv.identify_row(e.y)
+        if row:
+            self.mods_tv.selection_set(row)
+            self.popup(e, [("Открыть страницу мода", lambda: self.open_mod(False)),
+                           ("Открыть список изменений", lambda: self.open_mod(True)),
+                           ("Копировать ссылку", lambda: self.copy(f"{tb.WORKSHOP}?id={row}"))])
+
+    def items_menu(self, e):
+        row = self.items_tv.identify_row(e.y)
+        if row:
+            self.items_tv.selection_set(row)
+            self.popup(e, [("Открыть в Steam", lambda: webbrowser.open(f"{tb.WORKSHOP}?id={row}")),
+                           ("Проверить сейчас", lambda: self.check(row)),
+                           (None, None), ("Удалить", self.remove)])
+
+    def copy(self, text):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+
+    def settings(self):
+        snap = self.snap or {"check_time": "12:00", "threshold": 0.5, "notify": True}
+        w, f = self.dialog("Настройки")
+        ttk.Label(f, text="Настройки", style="Title.Card.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 14))
+        v_theme = tk.StringVar(value=self.prefs["theme"])
+        v_time = tk.StringVar(value=snap["check_time"])
+        v_thr = tk.IntVar(value=int(round(snap["threshold"] * 100)))
+        v_notify = tk.BooleanVar(value=snap["notify"])
+        v_auto = tk.BooleanVar(value=os.path.exists(STARTUP_LNK))
+        ttk.Label(f, text="Тема оформления", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=6)
+        tf = ttk.Frame(f, style="Card.TFrame")
+        tf.grid(row=1, column=1, sticky="w", padx=(12, 0))
+        ttk.Radiobutton(tf, text="Тёмная", value="dark", variable=v_theme).pack(side="left")
+        ttk.Radiobutton(tf, text="Светлая", value="light", variable=v_theme).pack(side="left", padx=(14, 0))
+        ttk.Label(f, text="Время ежедневной проверки (ЧЧ:ММ)", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=6)
+        ttk.Entry(f, textvariable=v_time, width=8).grid(row=2, column=1, sticky="w", padx=(12, 0))
+        ttk.Label(f, text="Порог рабочих модов для перехода сборки\nна новую версию игры, %",
+                  style="Card.TLabel", justify="left").grid(row=3, column=0, sticky="w", pady=6)
+        ttk.Spinbox(f, from_=10, to=100, increment=5, textvariable=v_thr, width=6).grid(row=3, column=1, sticky="w", padx=(12, 0))
+        ttk.Checkbutton(f, text="Показывать уведомления Windows об обновлениях",
+                        variable=v_notify).grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 4))
+        ttk.Checkbutton(f, text="Запускать вместе с Windows (свёрнутым)",
+                        variable=v_auto).grid(row=5, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Label(f, text=f"Данные приложения: {APP_DIR}", style="Muted.Card.TLabel").grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=(14, 0))
+
+        def save():
+            m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", v_time.get())
+            if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+                messagebox.showerror("Настройки", "Время нужно указать в формате ЧЧ:ММ, например 09:30.", parent=w)
+                return
+            try:
+                thr = min(100, max(10, int(v_thr.get())))
+            except (tk.TclError, ValueError):
+                messagebox.showerror("Настройки", "Порог — число от 10 до 100.", parent=w)
+                return
+            try:
+                set_autostart(v_auto.get())
+            except Exception as e:
+                messagebox.showerror("Настройки", f"Не удалось настроить автозапуск:\n{e}", parent=w)
+                return
+            self.send("settings", {"check_time": f"{int(m.group(1)):02d}:{m.group(2)}",
+                                   "threshold": thr / 100, "notify": v_notify.get()})
+            w.destroy()
+            if v_theme.get() != self.prefs["theme"]:
+                self.apply_theme(v_theme.get())
+
+        btns = ttk.Frame(f, style="Card.TFrame")
+        btns.grid(row=7, column=0, columnspan=2, sticky="e", pady=(18, 0))
+        ttk.Button(btns, text="Сохранить", style="Accent.TButton", command=save).pack(side="left")
+        ttk.Button(btns, text="Отмена", command=w.destroy).pack(side="left", padx=(8, 0))
+        self.show_dialog(w)
+
+    def on_close(self):
+        ans = messagebox.askyesnocancel(
+            APP_NAME, "Свернуть приложение, чтобы оно продолжало проверять обновления?\n\n"
+                      "Да — свернуть, Нет — закрыть совсем.", parent=self.root)
+        if ans is True:
+            self.root.iconify()
+        elif ans is False:
+            self.root.destroy()
+
+
+# ------------------------------------------------------------------ запуск
+
+def single_instance():
+    """Сокет-замок: второй экземпляр просто показывает окно первого."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", PORT))
+        s.listen(1)
+        return s, False
+    except OSError:
+        s.close()
+    try:
+        socket.create_connection(("127.0.0.1", PORT), timeout=2).close()
+        return None, True
+    except OSError:
+        return None, False
+
+
+def listen(sock, q):
+    while True:
+        try:
+            conn, _ = sock.accept()
+            conn.close()
+            q.put(("show",))
+        except OSError:
+            return
+
+
+def main():
+    global DATA_PATH
+    args = sys.argv[1:]
+
+    def opt(name):
+        return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
+
+    if opt("--data"):
+        DATA_PATH = os.path.abspath(opt("--data"))
+    selftest = int(opt("--selftest") or 0)
+    sock, running = (None, False) if selftest else single_instance()
+    if running:
+        return
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # чёткий текст на экранах с масштабом
+    except Exception:
+        pass
+    root = tk.Tk()
+    app = App(root, minimized="--minimized" in args, theme=opt("--theme") if selftest else None)
+    if sock:
+        threading.Thread(target=listen, args=(sock, app.q), daemon=True).start()
+    if selftest:
+        root.after(selftest * 1000, root.destroy)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

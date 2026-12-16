@@ -1,0 +1,25 @@
+# Секреты и личные данные — никогда не публиковать
+app_data*.json
+settings.json
+*.log
+*.pfx
+*.p12
+*.cer
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Сборка
+build/work/
+build/dist/
+build/*.ico
+build/version_info.gen.txt
+dist/
+*.spec
+*.exe
+*.rar
+*.zip

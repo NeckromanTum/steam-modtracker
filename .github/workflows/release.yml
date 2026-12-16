@@ -1,0 +1,78 @@
+# Сборка EXE и публикация релиза на GitHub.
+# Запускается, когда в репозиторий отправлен тег вида v1.0.0:
+#   git tag v1.0.0 && git push origin v1.0.0
+# Можно запустить и вручную во вкладке Actions (тогда релиз не создаётся,
+# готовые файлы лежат в артефактах запуска).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Проверка версии
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = (Select-String src/mod_tracker_app.pyw -Pattern '^APP_VERSION = "([\d.]+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "Тег ${{ github.ref_name }} не совпадает с APP_VERSION $v" }
+
+      - name: Сборка
+        shell: pwsh
+        run: ./build/build.ps1 -Python python
+
+      # Подпись выполняется, только если в Settings → Secrets добавлены
+      # SIGN_PFX_BASE64 (сертификат .pfx в base64) и SIGN_PFX_PASSWORD.
+      - name: Подпись
+        if: env.SIGN_PFX_BASE64 != ''
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
+          $env:SIGN_PFX = $pfx
+          ./build/sign.ps1 -File build/dist/SteamModTracker.exe
+          Copy-Item build/dist/SteamModTracker.exe build/dist/SteamModTracker/ -Force
+          $zip = Get-ChildItem build/dist/*.zip | Select-Object -First 1
+          Remove-Item $zip; Compress-Archive build/dist/SteamModTracker $zip.FullName
+          Remove-Item $pfx
+
+      - name: Контрольные суммы
+        shell: pwsh
+        run: |
+          Get-ChildItem build/dist -File -Include *.exe,*.zip | ForEach-Object {
+            "$((Get-FileHash $_.FullName).Hash.ToLower())  $($_.Name)"
+          } | Out-File build/dist/SHA256SUMS.txt -Encoding ascii
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SteamModTracker
+          path: |
+            build/dist/*.zip
+            build/dist/SteamModTracker.exe
+            build/dist/SHA256SUMS.txt
+
+      - name: Релиз
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: SteamModTracker ${{ github.ref_name }}
+          body_path: docs/RELEASE_NOTES.md
+          files: |
+            build/dist/*.zip
+            build/dist/SHA256SUMS.txt
