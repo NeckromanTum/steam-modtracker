@@ -295,6 +295,7 @@ class Worker(threading.Thread):
                 "game": tb.release_label(g), "game_name": g.get("name") or "",
                 "game_updated": g.get("updated") or 0, "version": tb.version_name(g),
                 "counts": c, "ready": b.ready(c), "crit": crit,
+                "author_crit": it.get("author_critical"),
                 "crit_pending": [f for f in crit if tb.mod_status(it["mods"][f], g) != "ok"],
                 "known": known, "total": total, "mods": mods, "last_check": it.get("last_check")})
         self.deps_seen = sum(1 for d in b.data["deps"].values() if "req" in d)
@@ -807,7 +808,8 @@ class App:
         sb = ttk.Scrollbar(lf)
         sb.pack(side="right", fill="y")
 
-        tv = ttk.Treeview(lf, columns=("crit", "title", "updated"), show="headings", selectmode="none", yscrollcommand=sb.set)
+        tv = ttk.Treeview(lf, columns=("crit", "title", "updated"), show="headings", selectmode="none",
+                          height=16, yscrollcommand=sb.set)
         sb.configure(command=tv.yview)
         tv.heading("crit", text="✓", command=lambda: None)
         tv.heading("title", text="МОД")
@@ -817,35 +819,30 @@ class App:
         tv.column("updated", width=100, anchor="center")
         tv.pack(fill="both", expand=True)
 
-        # Получить критические моды
-        crit = self.snap["crit"] if self.snap else {}
-        mods = [(fid, m[1], m[2], fid in crit) for fid, m in it["mods"] if m[3] != "missing"]
+        # it["mods"] — кортежи (fid, title, updated, status, crit_count|None)
+        mods = [m for m in it["mods"] if m[3] != "missing"]
+        checked = set(it.get("author_crit") or it.get("crit") or {})
+        v_count = tk.StringVar()
 
-        # Добавить строки
-        for fid, title, updated, is_crit in sorted(mods, key=lambda x: (-x[3], -x[2])):
-            val = "☑" if is_crit else "☐"
-            tv.insert("", "end", values=(val, plain(title), fmt(updated)), tags=("crit" if is_crit else "",))
+        def refresh_count():
+            v_count.set(f"Отмечено: {len(checked)} из {len(mods)}")
 
-        # Переключение при клике
+        for fid, title, updated, _st, _c in sorted(mods, key=lambda m: (m[0] not in checked, m[1].lower())):
+            tv.insert("", "end", iid=fid,
+                      values=("☑" if fid in checked else "☐", NON_BMP.sub("", title), tb.fmt(updated)))
+        refresh_count()
+
         def toggle_crit(e):
-            sel = tv.selection()
-            if not sel:
-                return
-            iid_row = sel[0]
-            vals = tv.item(iid_row, "values")
-            fid = [m[0] for m in mods if plain(m[1]) == vals[1]][0] if vals else None
+            fid = tv.identify_row(e.y)
             if not fid:
                 return
-            crit_list = list(crit.keys())
-            if fid in crit_list:
-                crit_list.remove(fid)
-            else:
-                crit_list.append(fid)
-            # Обновить чекбокс
-            new_val = "☑" if fid in crit_list else "☐"
-            tv.item(iid_row, values=(new_val, vals[1], vals[2]))
+            checked.symmetric_difference_update({fid})
+            vals = tv.item(fid, "values")
+            tv.item(fid, values=("☑" if fid in checked else "☐", vals[1], vals[2]))
+            refresh_count()
 
         tv.bind("<Button-1>", toggle_crit)
+        ttk.Label(f, textvariable=v_count, style="Muted.Card.TLabel").pack(anchor="w")
 
         # Кнопки
         btns = ttk.Frame(f, style="Card.TFrame")
@@ -853,9 +850,7 @@ class App:
         ttk.Button(btns, text="Отмена", command=w.destroy).pack(side="right")
 
         def save_crit():
-            # Собрать список отмеченных модов
-            crit_ids = [m[0] for m in mods if tv.item([t for t in tv.get_children() if tv.item(t, "values")[1] == plain(m[1])][0] if [t for t in tv.get_children() if tv.item(t, "values")[1] == plain(m[1])] else "")["values"][0] == "☑"]
-            self.send("set_critical", (iid, crit_ids))
+            self.send("set_critical", (iid, [m[0] for m in mods if m[0] in checked]))
             w.destroy()
 
         ttk.Button(btns, text="Сохранить", style="Accent.TButton", command=save_crit).pack(side="right", padx=(0, 8))

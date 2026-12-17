@@ -357,21 +357,18 @@ class Tracker:
         mods = self.data["items"][iid]["mods"]
         cnt = {}
 
-        # 1. Ручные метки автора (если есть)
-        author_crit = self.data["items"][iid].get("author_critical", [])
-        for fid in author_crit:
-            if fid in mods and not mods[fid].get("missing"):
-                cnt[fid] = cnt.get(fid, 0)  # сохранить или установить 0
-
-        # 2. Автоматические: RequiredItems зависимости
+        # Автоматический подсчёт: RequiredItems зависимости
         for fid in mods:
-            if fid in cnt:
-                continue  # уже помечена автором
             for r in self.data["deps"].get(fid, {}).get("req", []):
                 if r in mods and r != fid:
                     cnt[r] = cnt.get(r, 0) + 1
 
-        # 3. Библиотеки по названию
+        # Если автор сохранил свой список — он главный (число зависимостей сохраняем для показа)
+        author = self.data["items"][iid].get("author_critical")
+        if author is not None:
+            return {f: cnt.get(f, 0) for f in author if f in mods and not mods[f].get("missing")}
+
+        # Библиотеки по названию
         for fid, m in mods.items():
             if fid not in cnt and not m.get("missing") and LIB_RE.search(m.get("title", "")):
                 cnt[fid] = 0
