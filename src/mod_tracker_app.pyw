@@ -1175,8 +1175,19 @@ class App:
         v_status = tk.StringVar(value="Подключено ✓" if connected else "Не подключено")
         v_chat = tk.StringVar(value="")
         self._srv_proc = getattr(self, "_srv_proc", None)
-        v_srv_status = tk.StringVar(value="Сервер запущен ✓" if self._srv_proc and self._srv_proc.poll() is None else "Сервер не запущен")
+        srv_running = self._srv_proc and self._srv_proc.poll() is None
+        v_srv_status = tk.StringVar(value="Сервер запущен ✓" if srv_running else "Сервер не запущен")
         v_ip_info = tk.StringVar(value="")
+
+        # Если сервер уже работает — сразу показываем IP
+        if srv_running:
+            import socket as _sock
+            try:
+                local_ip = _sock.gethostbyname(_sock.gethostname())
+            except Exception:
+                local_ip = "127.0.0.1"
+            port_running = getattr(self, "_srv_port", "8080")
+            v_ip_info.set(f"Ваш IP в сети: {local_ip}:{port_running}  •  Для доступа снаружи нужен проброс порта")
 
         w, f = self.dialog("Сервер")
         w.resizable(True, True)
@@ -1245,7 +1256,7 @@ class App:
             self._srv_proc = sp.Popen(
                 [py_exe, srv_py, "--config", tmp_cfg],
                 creationflags=NO_WINDOW)
-            # Показать IP
+            self._srv_port = port  # запоминаем порт для следующего открытия диалога
             import socket as _sock
             try:
                 local_ip = _sock.gethostbyname(_sock.gethostname())
@@ -1254,6 +1265,17 @@ class App:
             v_srv_status.set(f"Сервер запущен ✓  (порт {port})")
             v_url.set(f"http://localhost:{port}")
             v_ip_info.set(f"Ваш IP в сети: {local_ip}:{port}  •  Для доступа снаружи нужен проброс порта")
+            # Автоматически обновляем статус раз в 2 секунды
+            def watch_server():
+                if not w.winfo_exists():
+                    return
+                alive = self._srv_proc and self._srv_proc.poll() is None
+                if not alive:
+                    v_srv_status.set("Сервер остановлен (процесс завершился)")
+                    v_ip_info.set("")
+                else:
+                    w.after(2000, watch_server)
+            w.after(2000, watch_server)
 
         def stop_server():
             if self._srv_proc and self._srv_proc.poll() is None:
