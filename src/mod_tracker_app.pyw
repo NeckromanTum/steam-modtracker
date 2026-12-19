@@ -1176,6 +1176,7 @@ class App:
         v_chat = tk.StringVar(value="")
         self._srv_proc = getattr(self, "_srv_proc", None)
         v_srv_status = tk.StringVar(value="Сервер запущен ✓" if self._srv_proc and self._srv_proc.poll() is None else "Сервер не запущен")
+        v_ip_info = tk.StringVar(value="")
 
         w, f = self.dialog("Сервер")
         w.resizable(True, True)
@@ -1193,36 +1194,26 @@ class App:
         v_port = tk.StringVar(value="8080")
         ttk.Entry(port_row, textvariable=v_port, width=8).pack(side="left", padx=(8, 0))
         ttk.Label(srv_f, textvariable=v_srv_status, style="Muted.Card.TLabel").pack(anchor="w", pady=(6, 0))
+        ttk.Label(srv_f, textvariable=v_ip_info, style="Muted.Card.TLabel").pack(anchor="w", pady=(2, 0))
 
         def start_server():
             import subprocess as sp
             port = v_port.get().strip() or "8080"
 
-            # Поиск server.py: 1) _MEIPASS (внутри EXE), 2) рядом с EXE, 3) рядом с .pyw
+            # server.py лежит в папке server\ рядом с EXE (или рядом с .pyw при разработке)
+            exe_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
             candidates = [
+                os.path.join(exe_dir, "server", "server.py"),
+                os.path.join(exe_dir, "..", "server", "server.py"),
                 os.path.join(getattr(sys, "_MEIPASS", ""), "server", "server.py"),
-                os.path.join(os.path.dirname(sys.executable), "server", "server.py"),
-                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "server.py"),
             ]
-            srv_py = next((p for p in candidates if os.path.exists(p)), None)
+            srv_py = next((os.path.normpath(p) for p in candidates if os.path.exists(p)), None)
 
             if not srv_py:
                 messagebox.showerror("Сервер",
-                    "Файл server.py не найден.\n\nОжидаемые места:\n" + "\n".join(candidates), parent=w)
+                    "Файл server\\server.py не найден рядом с приложением.\n\n"
+                    "Убедитесь что папка server\\ лежит рядом с SteamModTracker.exe", parent=w)
                 return
-
-            # Если server.py внутри _MEIPASS — копируем его во временную папку,
-            # потому что PyInstaller не позволяет запускать скрипты из _MEIPASS
-            run_py = srv_py
-            if getattr(sys, "frozen", False) and "_MEIPASS" in srv_py:
-                run_py = os.path.join(APP_DIR, "server.py")
-                import shutil
-                shutil.copy2(srv_py, run_py)
-                # Также копируем api_client и tracker_core рядом
-                for mod in ("tracker_core.py", "api_client.py"):
-                    src_mod = os.path.join(getattr(sys, "_MEIPASS", ""), mod)
-                    if os.path.exists(src_mod):
-                        shutil.copy2(src_mod, os.path.join(APP_DIR, mod))
 
             tmp_cfg = os.path.join(APP_DIR, "server_run_config.json")
             with open(tmp_cfg, "w", encoding="utf-8") as fc:
@@ -1230,27 +1221,39 @@ class App:
                            "data_path": os.path.join(APP_DIR, "server_data.json"),
                            "max_users": 50, "log_path": os.path.join(APP_DIR, "server.log")}, fc)
 
-            # Из EXE нет Python — ищем python.exe рядом или системный python
-            if getattr(sys, "frozen", False):
-                py_exe = os.path.join(os.path.dirname(sys.executable), "python.exe")
-                if not os.path.exists(py_exe):
-                    # Проверяем системный Python
-                    result = sp.run(["python", "--version"], capture_output=True, timeout=5)
-                    if result.returncode != 0:
-                        messagebox.showerror("Сервер",
-                            "Для запуска сервера нужен Python.\n\n"
-                            "Скачайте Python 3.10+ с python.org и установите его,\n"
-                            "или положите python.exe рядом с SteamModTracker.exe", parent=w)
-                        return
-                    py_exe = "python"
-            else:
-                py_exe = sys.executable
+            # Ищем Python
+            py_candidates = [
+                os.path.join(exe_dir, "python.exe"),
+                "python",
+                "py",
+            ]
+            py_exe = None
+            for py in py_candidates:
+                try:
+                    r = sp.run([py, "--version"], capture_output=True, timeout=5)
+                    if r.returncode == 0:
+                        py_exe = py
+                        break
+                except Exception:
+                    continue
+
+            if not py_exe:
+                messagebox.showerror("Сервер",
+                    "Python не найден.\n\nСкачайте Python 3.10+ с python.org и установите его.", parent=w)
+                return
 
             self._srv_proc = sp.Popen(
-                [py_exe, run_py, "--config", tmp_cfg],
+                [py_exe, srv_py, "--config", tmp_cfg],
                 creationflags=NO_WINDOW)
+            # Показать IP
+            import socket as _sock
+            try:
+                local_ip = _sock.gethostbyname(_sock.gethostname())
+            except Exception:
+                local_ip = "127.0.0.1"
             v_srv_status.set(f"Сервер запущен ✓  (порт {port})")
             v_url.set(f"http://localhost:{port}")
+            v_ip_info.set(f"Ваш IP в сети: {local_ip}:{port}  •  Для доступа снаружи нужен проброс порта")
 
         def stop_server():
             if self._srv_proc and self._srv_proc.poll() is None:

@@ -43,13 +43,19 @@ if ($LASTEXITCODE -ne 0) { throw "PyInstaller завершился с ошибк
 $exe = "$b\dist\SteamModTracker.exe"
 if ($Sign) { & "$b\sign.ps1" -File $exe }
 
-# папка релиза: EXE + инструкция
+# папка релиза: EXE + сервер + инструкция
 $pkg = "$b\dist\SteamModTracker"
 Remove-Item -Recurse -Force $pkg -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $pkg | Out-Null
+New-Item -ItemType Directory "$pkg\server" | Out-Null
 Copy-Item $exe $pkg
 Copy-Item "$root\docs\README_USER.txt" "$pkg\Прочитай меня.txt"
 Copy-Item "$root\LICENSE" "$pkg\LICENSE.txt"
+# Сервер — отдельные файлы рядом с EXE (требует Python)
+Copy-Item "$root\server\server.py" "$pkg\server\"
+Copy-Item "$root\server\server_config.json" "$pkg\server\"
+Copy-Item "$root\src\tracker_core.py" "$pkg\server\"
+Copy-Item "$root\src\api_client.py" "$pkg\server\"
 
 $zip = "$b\dist\SteamModTracker-$version-win64.zip"
 Remove-Item $zip -ErrorAction SilentlyContinue
