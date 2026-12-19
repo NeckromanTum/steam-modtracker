@@ -35,7 +35,7 @@ except ImportError:
     ServerClient = None  # при сборке EXE может не быть отдельно
 
 APP_NAME = "Трекер модов Steam Workshop"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "SteamModTracker")
 os.makedirs(APP_DIR, exist_ok=True)
 tb.LOG_PATH = os.path.join(APP_DIR, "app.log")
