@@ -72,6 +72,18 @@ PALETTES = {
 }
 
 
+def get_clipboard():
+    """Читает буфер обмена через PowerShell — работает в модальных диалогах."""
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Get-Clipboard"],
+            capture_output=True, text=True, timeout=3,
+            creationflags=NO_WINDOW)
+        return r.stdout.strip()
+    except Exception:
+        return ""
+
+
 def plain(text):
     """HTML-разметка сообщений ядра -> обычный текст без эмодзи, которые не умеет Tk."""
     text = html.unescape(re.sub(r"<[^>]+>", "", text))
@@ -483,6 +495,7 @@ class App:
         ttk.Button(bar, text="Проверить всё", command=lambda: self.check(None)).pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="✕  Удалить", command=self.remove).pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="⚙  Критические моды", command=self.author_dialog).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="📋  Режим автора", command=self.author_mode_dialog).pack(side="left", padx=(8, 0))
 
         status = ttk.Frame(outer, padding=(2, 8, 0, 0))
         status.pack(side="bottom", fill="x")
@@ -795,6 +808,181 @@ class App:
         set_titlebar(w, self.prefs["theme"] == "dark")
         w.grab_set()
 
+    def author_mode_dialog(self):
+        """Режим автора сборки: добавить свою сборку и пометить критические моды."""
+        # Читаем буфер ДО открытия диалога — пока главное окно владеет фокусом
+        initial_url = ""
+        try:
+            clip = self.root.clipboard_get()
+            if clip and tb.extract_ids(clip) and len(clip) < 2000:
+                initial_url = clip.strip()
+        except tk.TclError:
+            pass
+
+        w, f = self.dialog("Режим автора сборки")
+        w.resizable(True, True)
+        w.geometry("700x560")
+
+        ttk.Label(f, text="Режим автора сборки", style="Title.Card.TLabel").pack(anchor="w")
+        if initial_url:
+            hint = "Ссылка из буфера обмена подставлена автоматически. Нажмите «Добавить»."
+        else:
+            hint = "Добавьте свою сборку Steam Workshop и отметьте критически важные моды.\nКритические моды — те, без которых не работают другие моды сборки."
+        ttk.Label(f, text=hint, style="Muted.Card.TLabel", justify="left").pack(anchor="w", pady=(6, 14))
+
+        # Верхняя часть: добавить сборку
+        add_f = ttk.Frame(f, style="Card.TFrame", padding=(12, 8))
+        add_f.pack(fill="x", pady=(0, 10))
+        ttk.Label(add_f, text="Ссылка на вашу сборку:", style="Card.TLabel").pack(anchor="w")
+        url_row = ttk.Frame(add_f, style="Card.TFrame")
+        url_row.pack(fill="x", pady=(6, 0))
+        v_url = tk.StringVar(value=initial_url)
+        url_e = ttk.Entry(url_row, textvariable=v_url, width=55)
+        url_e.pack(side="left", fill="x", expand=True)
+
+        def paste_url(e=None):
+            clip = get_clipboard()
+            if clip:
+                url_e.delete(0, tk.END)
+                url_e.insert(0, clip.strip())
+            return "break"
+
+        url_e.bind("<<Paste>>", paste_url)
+        url_e.bind("<Control-v>", paste_url)
+        url_e.bind("<Control-V>", paste_url)
+        v_add_status = tk.StringVar()
+        ttk.Label(add_f, textvariable=v_add_status, style="Muted.Card.TLabel").pack(anchor="w", pady=(4, 0))
+
+        # Выбор сборки из уже добавленных
+        my_colls = [it for it in (self.snap["items"] if self.snap else []) if it["kind"] == "collection"]
+        if my_colls:
+            ttk.Label(add_f, text="Или выберите из уже добавленных:", style="Muted.Card.TLabel").pack(anchor="w", pady=(8, 4))
+            v_sel = tk.StringVar()
+            cb = ttk.Combobox(add_f, textvariable=v_sel, state="readonly", width=60,
+                              values=[f"{it['title'][:50]}  [{it['id']}]" for it in my_colls])
+            cb.pack(anchor="w")
+
+        # Нижняя часть: таблица модов
+        ttk.Label(f, text="Отметьте критически важные моды:", style="Section.Card.TLabel").pack(anchor="w", pady=(10, 4))
+        list_f = ttk.Frame(f)
+        list_f.pack(fill="both", expand=True)
+        sb2 = ttk.Scrollbar(list_f)
+        sb2.pack(side="right", fill="y")
+        tv = ttk.Treeview(list_f, columns=("crit", "title", "updated", "status"),
+                          show="headings", selectmode="none", height=12, yscrollcommand=sb2.set)
+        sb2.configure(command=tv.yview)
+        tv.heading("crit", text="✓")
+        tv.heading("title", text="МОД")
+        tv.heading("updated", text="ОБНОВЛЁН")
+        tv.heading("status", text="СТАТУС")
+        tv.column("crit", width=28, anchor="center")
+        tv.column("title", width=360)
+        tv.column("updated", width=100, anchor="center")
+        tv.column("status", width=120, anchor="center")
+        tv.pack(fill="both", expand=True)
+
+        v_count = tk.StringVar(value="Выберите сборку")
+        ttk.Label(f, textvariable=v_count, style="Muted.Card.TLabel").pack(anchor="w", pady=(4, 0))
+
+        current_iid = [None]
+        checked = set()
+
+        STATUS_LABEL = {"ok": "✓ рабочий", "old": "не обновлён", "bad": "другая версия",
+                        "missing": "удалён", "unknown": "нет данных"}
+
+        def load_collection(iid):
+            current_iid[0] = iid
+            checked.clear()
+            # Загрузить уже сохранённые метки автора
+            it_data = self.worker.bot.data["items"].get(iid) if self.worker.bot else None
+            if it_data:
+                for fid in (it_data.get("author_critical") or []):
+                    checked.add(fid)
+            # Найти сборку в snap
+            snap_it = next((it for it in (self.snap["items"] if self.snap else []) if it["id"] == iid), None)
+            tv.delete(*tv.get_children())
+            if not snap_it:
+                v_count.set("Нет данных о сборке — сначала добавьте её.")
+                return
+            crit_auto = set(snap_it.get("crit") or {})
+            mods = [m for m in snap_it["mods"] if m[3] != "missing"]
+            for fid, title, updated, st, _ in sorted(mods, key=lambda m: (m[0] not in checked, m[1].lower())):
+                pre_check = fid in checked or fid in crit_auto
+                if pre_check:
+                    checked.add(fid)
+                tv.insert("", "end", iid=fid,
+                          values=("☑" if fid in checked else "☐",
+                                  NON_BMP.sub("", title),
+                                  tb.fmt(updated),
+                                  STATUS_LABEL.get(st, st)))
+            v_count.set(f"Отмечено критических: {len(checked)} из {len(mods)}")
+
+        def toggle(e):
+            fid = tv.identify_row(e.y)
+            if not fid:
+                return
+            checked.symmetric_difference_update({fid})
+            vals = tv.item(fid, "values")
+            tv.item(fid, values=("☑" if fid in checked else "☐", vals[1], vals[2], vals[3]))
+            snap_it = next((it for it in (self.snap["items"] if self.snap else []) if it["id"] == current_iid[0]), None)
+            total = len([m for m in snap_it["mods"] if m[3] != "missing"]) if snap_it else 0
+            v_count.set(f"Отмечено критических: {len(checked)} из {total}")
+
+        tv.bind("<Button-1>", toggle)
+
+        if my_colls:
+            def on_coll_select(*_):
+                idx = cb.current()
+                if idx >= 0:
+                    load_collection(my_colls[idx]["id"])
+            cb.bind("<<ComboboxSelected>>", on_coll_select)
+
+        def add_collection():
+            text = v_url.get().strip()
+            ids = tb.extract_ids(text)
+            if not ids:
+                v_add_status.set("✗ Не найдена ссылка на сборку")
+                return
+            iid = ids[0]
+            v_add_status.set("Добавляю…")
+            w.update()
+            self.send("add_many", text)
+            v_add_status.set(f"✓ Добавлено. Дождитесь загрузки и выберите сборку из списка.")
+
+        ttk.Button(url_row, text="Добавить", command=add_collection).pack(side="left", padx=(8, 0))
+
+        # Экспорт
+        def export_crit():
+            iid = current_iid[0]
+            if not iid:
+                messagebox.showwarning("Режим автора", "Сначала выберите сборку.", parent=w)
+                return
+            try:
+                self.send("set_critical", (iid, list(checked)))
+                data = self.worker.bot.export_critical(iid)
+                import tkinter.filedialog as fd
+                path = fd.asksaveasfilename(parent=w, defaultextension=".json",
+                                            filetypes=[("JSON", "*.json"), ("Все файлы", "*.*")],
+                                            initialfile=f"critical_{iid}.json")
+                if path:
+                    with open(path, "w", encoding="utf-8") as fout:
+                        json.dump(data, fout, ensure_ascii=False, indent=2)
+                    messagebox.showinfo("Режим автора", f"Экспортировано: {path}", parent=w)
+            except Exception as e:
+                messagebox.showerror("Режим автора", str(e), parent=w)
+
+        btns = ttk.Frame(f, style="Card.TFrame")
+        btns.pack(fill="x", pady=(12, 0))
+        ttk.Button(btns, text="Сохранить метки", style="Accent.TButton",
+                   command=lambda: self.send("set_critical", (current_iid[0], list(checked))) or messagebox.showinfo(
+                       "Режим автора", "Критические моды сохранены.", parent=w) if current_iid[0] else None
+                   ).pack(side="left")
+        ttk.Button(btns, text="Экспортировать JSON", command=export_crit).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="Закрыть", command=w.destroy).pack(side="right")
+
+        self.show_dialog(w)
+        w.after(50, url_e.focus_force)
+
     def author_dialog(self):
         """Редактирование критических модов выбранной сборки."""
         it = self.current()
@@ -862,18 +1050,22 @@ class App:
         self.show_dialog(w)
 
     def add(self):
+        # Читаем буфер ДО открытия диалога — пока главное окно владеет фокусом
         initial = ""
         try:
             clip = self.root.clipboard_get()
-            if tb.extract_ids(clip) and len(clip) < 1000:
+            if clip and tb.extract_ids(clip) and len(clip) < 2000:
                 initial = clip.strip()
         except tk.TclError:
             pass
         w, f = self.dialog("Добавить сборку или мод")
         ttk.Label(f, text="Добавить сборку или мод", style="Title.Card.TLabel").pack(anchor="w")
-        ttk.Label(f, text="Вставьте текст со ссылками на сборки и моды Steam Workshop.\n"
-                          "Или просто числа (ID модов). Все ссылки найдутся автоматически.",
-                  style="Muted.Card.TLabel", justify="left").pack(anchor="w", pady=(6, 14))
+
+        if initial:
+            hint = "Ссылка из буфера обмена подставлена автоматически.\nПроверьте и нажмите «Добавить» или Enter."
+        else:
+            hint = "Скопируйте ссылку Steam Workshop и снова нажмите «＋ Добавить».\nИли введите ссылку вручную."
+        ttk.Label(f, text=hint, style="Muted.Card.TLabel", justify="left").pack(anchor="w", pady=(6, 14))
 
         v = tk.StringVar(value=initial)
         v_preview = tk.StringVar(value="")
@@ -881,9 +1073,14 @@ class App:
         # Text поле для ввода
         tf = ttk.Frame(f)
         tf.pack(fill="both", expand=True, pady=(0, 8))
-        t = tk.Text(tf, height=5, wrap="word", font=(FONT, 9), relief="flat", borderwidth=1)
+        p = self.p
+        t = tk.Text(tf, height=5, wrap="word", font=(FONT, 9), relief="flat", borderwidth=1,
+                    background=p["entry"], foreground=p["fg"], insertbackground=p["fg"],
+                    selectbackground=p["select"], selectforeground=p["select_fg"])
         t.pack(fill="both", expand=True, side="left")
-        t.insert("1.0", initial)
+        if initial:
+            t.insert("1.0", initial)
+            t.tag_add(tk.SEL, "1.0", tk.END)
         sb = ttk.Scrollbar(tf, orient="vertical", command=t.yview)
         t.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
@@ -894,7 +1091,7 @@ class App:
             if ids:
                 v_preview.set(f"✓ Найдено {len(ids)} ссылок: " + ", ".join(ids[:5]) + ("..." if len(ids) > 5 else ""))
             else:
-                v_preview.set("✗ Ссылок не найдено")
+                v_preview.set("Введите ссылку или ID мода")
 
         t.bind("<KeyRelease>", update_preview)
         update_preview()
@@ -918,7 +1115,7 @@ class App:
         ttk.Button(btns, text="Добавить", style="Accent.TButton", command=ok).pack(side="right", padx=(0, 8))
         t.bind("<Control-Return>", ok)
         self.show_dialog(w)
-        t.focus_set()
+        w.after(50, lambda: (t.focus_force(), t.mark_set(tk.INSERT, "end")))
 
     def check(self, iid):
         if not (self.snap and self.snap["items"]) or (iid is not None and not self.current()):
@@ -977,29 +1174,78 @@ class App:
         v_url = tk.StringVar(value=saved.url if saved else "http://localhost:8080")
         v_status = tk.StringVar(value="Подключено ✓" if connected else "Не подключено")
         v_chat = tk.StringVar(value="")
+        self._srv_proc = getattr(self, "_srv_proc", None)
+        v_srv_status = tk.StringVar(value="Сервер запущен ✓" if self._srv_proc and self._srv_proc.poll() is None else "Сервер не запущен")
 
         w, f = self.dialog("Сервер")
-        ttk.Label(f, text="Подключение к серверу", style="Title.Card.TLabel").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 14))
-        ttk.Label(f, text="URL сервера", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=6)
-        ttk.Entry(f, textvariable=v_url, width=40).grid(row=1, column=1, sticky="w", padx=(12, 0))
-        ttk.Label(f, text="Статус", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=6)
-        ttk.Label(f, textvariable=v_status, style="Muted.Card.TLabel").grid(row=2, column=1, sticky="w", padx=(12, 0))
+        w.resizable(True, True)
+
+        # Секция: запуск своего сервера
+        srv_f = ttk.Frame(f, style="Card.TFrame", padding=(12, 8))
+        srv_f.pack(fill="x", pady=(0, 14))
+        ttk.Label(srv_f, text="Запустить собственный сервер", style="Section.Card.TLabel").pack(anchor="w")
+        ttk.Label(srv_f, text="Запустите сервер на этом компьютере, чтобы другие\n"
+                              "пользователи могли подключиться по сети.",
+                  style="Muted.Card.TLabel", justify="left").pack(anchor="w", pady=(4, 8))
+        port_row = ttk.Frame(srv_f, style="Card.TFrame")
+        port_row.pack(anchor="w")
+        ttk.Label(port_row, text="Порт:", style="Card.TLabel").pack(side="left")
+        v_port = tk.StringVar(value="8080")
+        ttk.Entry(port_row, textvariable=v_port, width=8).pack(side="left", padx=(8, 0))
+        ttk.Label(srv_f, textvariable=v_srv_status, style="Muted.Card.TLabel").pack(anchor="w", pady=(6, 0))
+
+        def start_server():
+            import subprocess as sp
+            port = v_port.get().strip() or "8080"
+            srv_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "server.py")
+            if not os.path.exists(srv_py):
+                srv_py = os.path.join(os.path.dirname(sys.executable), "server", "server.py")
+            if not os.path.exists(srv_py):
+                messagebox.showerror("Сервер", "Файл server.py не найден.", parent=w)
+                return
+            cfg_path = os.path.join(os.path.dirname(srv_py), "server_config.json")
+            # Временный конфиг с нужным портом
+            tmp_cfg = os.path.join(APP_DIR, "server_run_config.json")
+            with open(tmp_cfg, "w", encoding="utf-8") as fc:
+                json.dump({"host": "0.0.0.0", "port": int(port),
+                           "data_path": os.path.join(APP_DIR, "server_data.json"),
+                           "max_users": 50, "log_path": os.path.join(APP_DIR, "server.log")}, fc)
+            self._srv_proc = sp.Popen(
+                [sys.executable, srv_py, "--config", tmp_cfg],
+                creationflags=NO_WINDOW)
+            v_srv_status.set(f"Сервер запущен ✓  (порт {port})")
+            v_url.set(f"http://localhost:{port}")
+
+        def stop_server():
+            if self._srv_proc and self._srv_proc.poll() is None:
+                self._srv_proc.terminate()
+                self._srv_proc = None
+                v_srv_status.set("Сервер остановлен")
+
+        srv_btns = ttk.Frame(srv_f, style="Card.TFrame")
+        srv_btns.pack(anchor="w", pady=(8, 0))
+        ttk.Button(srv_btns, text="Запустить сервер", style="Accent.TButton", command=start_server).pack(side="left")
+        ttk.Button(srv_btns, text="Остановить", command=stop_server).pack(side="left", padx=(8, 0))
+
+        ttk.Separator(f, orient="horizontal").pack(fill="x", pady=10)
+
+        # Секция: подключение к серверу
+        ttk.Label(f, text="Подключение к серверу", style="Section.Card.TLabel").pack(anchor="w")
+        con_f = ttk.Frame(f, style="Card.TFrame", padding=(0, 8))
+        con_f.pack(fill="x")
+        ttk.Label(con_f, text="URL сервера", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(con_f, textvariable=v_url, width=42).grid(row=0, column=1, sticky="w", padx=(12, 0))
+        ttk.Label(con_f, text="Статус", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Label(con_f, textvariable=v_status, style="Muted.Card.TLabel").grid(row=1, column=1, sticky="w", padx=(12, 0))
 
         if connected:
             try:
                 me = saved.me()
                 v_chat.set(f"chat_id: {me['chat_id']}  •  устройство: {me.get('device', '?')}")
             except Exception:
-                v_chat.set("Ошибка: сервер недоступен")
-            ttk.Label(f, textvariable=v_chat, style="Muted.Card.TLabel").grid(
-                row=3, column=0, columnspan=2, sticky="w", pady=(0, 6))
-
-        ttk.Label(f, text="Режим (TODO: переключение в следующей версии)",
-                  style="Muted.Card.TLabel").grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
-
-        btns = ttk.Frame(f, style="Card.TFrame")
-        btns.grid(row=5, column=0, columnspan=2, sticky="e", pady=(18, 0))
+                v_chat.set("Сервер недоступен")
+            ttk.Label(con_f, textvariable=v_chat, style="Muted.Card.TLabel").grid(
+                row=2, column=0, columnspan=2, sticky="w", pady=(0, 4))
 
         def connect():
             url = v_url.get().strip()
@@ -1010,19 +1256,16 @@ class App:
             w.update()
             try:
                 c = ServerClient(url)
-                ok = c.ping()
-                if not ok:
+                if not c.ping():
                     raise RuntimeError("Сервер недоступен")
-                # Регистрируемся если нет токена
                 if not saved or saved.url != url:
                     result = c.register("SteamModTracker App")
                     c.save(result["chat_id"])
                     v_status.set(f"Подключено ✓  (chat_id: {result['chat_id']})")
                 else:
-                    saved.save()
                     me = saved.me()
                     v_status.set(f"Подключено ✓  (chat_id: {me['chat_id']})")
-                messagebox.showinfo("Сервер", "Успешно подключено!\n\nПереключение на серверный режим будет доступно в следующей версии.", parent=w)
+                messagebox.showinfo("Сервер", "Успешно подключено!", parent=w)
             except Exception as e:
                 v_status.set(f"Ошибка: {e}")
                 messagebox.showerror("Сервер", f"Не удалось подключиться:\n{e}", parent=w)
@@ -1030,12 +1273,13 @@ class App:
         def disconnect():
             ServerClient.clear_saved()
             v_status.set("Не подключено")
-            messagebox.showinfo("Сервер", "Токен удалён. Приложение работает локально.", parent=w)
 
+        btns = ttk.Frame(f, style="Card.TFrame")
+        btns.pack(fill="x", pady=(14, 0))
         ttk.Button(btns, text="Подключиться", style="Accent.TButton", command=connect).pack(side="left")
         if connected:
             ttk.Button(btns, text="Выйти", command=disconnect).pack(side="left", padx=(8, 0))
-        ttk.Button(btns, text="Закрыть", command=w.destroy).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="Закрыть", command=w.destroy).pack(side="right")
         self.show_dialog(w)
 
     def settings(self):
