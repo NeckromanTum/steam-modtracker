@@ -29,6 +29,10 @@ from tkinter import ttk, messagebox
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tracker_core as tb  # noqa: E402
 from tracker_core import notify  # noqa: E402
+try:
+    from api_client import ServerClient
+except ImportError:
+    ServerClient = None  # при сборке EXE может не быть отдельно
 
 APP_NAME = "Трекер модов Steam Workshop"
 APP_VERSION = "1.0.0"
@@ -466,6 +470,7 @@ class App:
         ttk.Label(head, text="◆", style="Logo.Card.TLabel").pack(side="left", padx=(0, 10))
         ttk.Label(head, text=APP_NAME, style="App.Card.TLabel").pack(side="left")
         ttk.Button(head, text="⚙  Настройки", style="Ghost.TButton", command=self.settings).pack(side="right")
+        ttk.Button(head, text="🌐  Сервер", style="Ghost.TButton", command=self.server_dialog).pack(side="right", padx=(0, 4))
         self.theme_btn = ttk.Button(head, style="Ghost.TButton", command=self.toggle_theme)
         self.theme_btn.pack(side="right", padx=(0, 4))
         self.v_next = tk.StringVar()
@@ -960,6 +965,78 @@ class App:
     def copy(self, text):
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
+
+    def server_dialog(self):
+        """Диалог подключения к серверу SteamModTracker."""
+        if ServerClient is None:
+            messagebox.showerror(APP_NAME, "Модуль api_client недоступен.", parent=self.root)
+            return
+
+        saved = ServerClient.load_saved()
+        connected = saved is not None
+        v_url = tk.StringVar(value=saved.url if saved else "http://localhost:8080")
+        v_status = tk.StringVar(value="Подключено ✓" if connected else "Не подключено")
+        v_chat = tk.StringVar(value="")
+
+        w, f = self.dialog("Сервер")
+        ttk.Label(f, text="Подключение к серверу", style="Title.Card.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 14))
+        ttk.Label(f, text="URL сервера", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=6)
+        ttk.Entry(f, textvariable=v_url, width=40).grid(row=1, column=1, sticky="w", padx=(12, 0))
+        ttk.Label(f, text="Статус", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=6)
+        ttk.Label(f, textvariable=v_status, style="Muted.Card.TLabel").grid(row=2, column=1, sticky="w", padx=(12, 0))
+
+        if connected:
+            try:
+                me = saved.me()
+                v_chat.set(f"chat_id: {me['chat_id']}  •  устройство: {me.get('device', '?')}")
+            except Exception:
+                v_chat.set("Ошибка: сервер недоступен")
+            ttk.Label(f, textvariable=v_chat, style="Muted.Card.TLabel").grid(
+                row=3, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
+        ttk.Label(f, text="Режим (TODO: переключение в следующей версии)",
+                  style="Muted.Card.TLabel").grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+        btns = ttk.Frame(f, style="Card.TFrame")
+        btns.grid(row=5, column=0, columnspan=2, sticky="e", pady=(18, 0))
+
+        def connect():
+            url = v_url.get().strip()
+            if not url:
+                messagebox.showerror("Сервер", "Укажите URL сервера.", parent=w)
+                return
+            v_status.set("Подключаюсь…")
+            w.update()
+            try:
+                c = ServerClient(url)
+                ok = c.ping()
+                if not ok:
+                    raise RuntimeError("Сервер недоступен")
+                # Регистрируемся если нет токена
+                if not saved or saved.url != url:
+                    result = c.register("SteamModTracker App")
+                    c.save(result["chat_id"])
+                    v_status.set(f"Подключено ✓  (chat_id: {result['chat_id']})")
+                else:
+                    saved.save()
+                    me = saved.me()
+                    v_status.set(f"Подключено ✓  (chat_id: {me['chat_id']})")
+                messagebox.showinfo("Сервер", "Успешно подключено!\n\nПереключение на серверный режим будет доступно в следующей версии.", parent=w)
+            except Exception as e:
+                v_status.set(f"Ошибка: {e}")
+                messagebox.showerror("Сервер", f"Не удалось подключиться:\n{e}", parent=w)
+
+        def disconnect():
+            ServerClient.clear_saved()
+            v_status.set("Не подключено")
+            messagebox.showinfo("Сервер", "Токен удалён. Приложение работает локально.", parent=w)
+
+        ttk.Button(btns, text="Подключиться", style="Accent.TButton", command=connect).pack(side="left")
+        if connected:
+            ttk.Button(btns, text="Выйти", command=disconnect).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="Закрыть", command=w.destroy).pack(side="left", padx=(8, 0))
+        self.show_dialog(w)
 
     def settings(self):
         snap = self.snap or {"check_time": "12:00", "threshold": 0.5, "notify": True}
