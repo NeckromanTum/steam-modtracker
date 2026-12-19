@@ -169,7 +169,7 @@ def extract_ids(text):
 
     for m in _ID_PARAM.finditer(text):
         add(m.group(1))
-    for m in re.finditer(r"/sharedfiles/(?:filedetails/changelog|filedetails|sharedfile)/?(\d+)", text):
+    for m in re.finditer(r"/(?:sharedfiles/)?filedetails(?:/changelog)?/(\d+)", text):
         add(m.group(1))
     # голые числа — только если в тексте нет параметров id= (иначе даты/версии попадут)
     if not _ID_PARAM.search(text):
@@ -381,8 +381,8 @@ class Tracker:
             raise ValueError(f"Сборка {iid} не найдена")
         mods = self.data["items"][iid]["mods"]
         # Валидация: только существующие моды
-        valid = [fid for fid in critical_ids if fid in mods and not mods[fid].get("missing")]
-        self.data["items"][iid]["author_critical"] = valid
+        valid = [fid for fid in (critical_ids or []) if fid in mods and not mods[fid].get("missing")]
+        self.data["items"][iid]["author_critical"] = valid if critical_ids is not None else None
         self.save()
         log(f"Критические моды сборки {iid}: {len(valid)} помечено")
 
