@@ -1197,21 +1197,57 @@ class App:
         def start_server():
             import subprocess as sp
             port = v_port.get().strip() or "8080"
-            srv_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "server.py")
-            if not os.path.exists(srv_py):
-                srv_py = os.path.join(os.path.dirname(sys.executable), "server", "server.py")
-            if not os.path.exists(srv_py):
-                messagebox.showerror("Сервер", "Файл server.py не найден.", parent=w)
+
+            # Поиск server.py: 1) _MEIPASS (внутри EXE), 2) рядом с EXE, 3) рядом с .pyw
+            candidates = [
+                os.path.join(getattr(sys, "_MEIPASS", ""), "server", "server.py"),
+                os.path.join(os.path.dirname(sys.executable), "server", "server.py"),
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "server.py"),
+            ]
+            srv_py = next((p for p in candidates if os.path.exists(p)), None)
+
+            if not srv_py:
+                messagebox.showerror("Сервер",
+                    "Файл server.py не найден.\n\nОжидаемые места:\n" + "\n".join(candidates), parent=w)
                 return
-            cfg_path = os.path.join(os.path.dirname(srv_py), "server_config.json")
-            # Временный конфиг с нужным портом
+
+            # Если server.py внутри _MEIPASS — копируем его во временную папку,
+            # потому что PyInstaller не позволяет запускать скрипты из _MEIPASS
+            run_py = srv_py
+            if getattr(sys, "frozen", False) and "_MEIPASS" in srv_py:
+                run_py = os.path.join(APP_DIR, "server.py")
+                import shutil
+                shutil.copy2(srv_py, run_py)
+                # Также копируем api_client и tracker_core рядом
+                for mod in ("tracker_core.py", "api_client.py"):
+                    src_mod = os.path.join(getattr(sys, "_MEIPASS", ""), mod)
+                    if os.path.exists(src_mod):
+                        shutil.copy2(src_mod, os.path.join(APP_DIR, mod))
+
             tmp_cfg = os.path.join(APP_DIR, "server_run_config.json")
             with open(tmp_cfg, "w", encoding="utf-8") as fc:
                 json.dump({"host": "0.0.0.0", "port": int(port),
                            "data_path": os.path.join(APP_DIR, "server_data.json"),
                            "max_users": 50, "log_path": os.path.join(APP_DIR, "server.log")}, fc)
+
+            # Из EXE нет Python — ищем python.exe рядом или системный python
+            if getattr(sys, "frozen", False):
+                py_exe = os.path.join(os.path.dirname(sys.executable), "python.exe")
+                if not os.path.exists(py_exe):
+                    # Проверяем системный Python
+                    result = sp.run(["python", "--version"], capture_output=True, timeout=5)
+                    if result.returncode != 0:
+                        messagebox.showerror("Сервер",
+                            "Для запуска сервера нужен Python.\n\n"
+                            "Скачайте Python 3.10+ с python.org и установите его,\n"
+                            "или положите python.exe рядом с SteamModTracker.exe", parent=w)
+                        return
+                    py_exe = "python"
+            else:
+                py_exe = sys.executable
+
             self._srv_proc = sp.Popen(
-                [sys.executable, srv_py, "--config", tmp_cfg],
+                [py_exe, run_py, "--config", tmp_cfg],
                 creationflags=NO_WINDOW)
             v_srv_status.set(f"Сервер запущен ✓  (порт {port})")
             v_url.set(f"http://localhost:{port}")

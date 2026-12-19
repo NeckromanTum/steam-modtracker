@@ -32,7 +32,10 @@ $v4 = (($version.Split('.') + @('0','0','0','0'))[0..3]) -join ', '
 
 & $py -m PyInstaller --noconfirm --clean --onefile --windowed --name SteamModTracker `
     --icon "$b\icon.ico" --version-file "$b\version_info.gen.txt" `
-    --add-data "$src\icon.png;." --paths "$src" `
+    --add-data "$src\icon.png;." `
+    --add-data "$root\server\server.py;server" `
+    --add-data "$root\server\server_config.json;server" `
+    --paths "$src" `
     --hidden-import tracker_core `
     --distpath "$b\dist" --workpath "$b\work" --specpath "$b\work" "$src\mod_tracker_app.pyw"
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller завершился с ошибкой" }
