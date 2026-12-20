@@ -1292,12 +1292,19 @@ class App:
 
         # Секция: подключение к серверу
         ttk.Label(f, text="Подключение к серверу", style="Section.Card.TLabel").pack(anchor="w")
-        con_f = ttk.Frame(f, style="Card.TFrame", padding=(0, 8))
+        ttk.Label(f, text="Нажмите «Найти серверы» — приложение покажет доступные серверы\n"
+                          "отсортированные по прогрессу сборок. Или введите URL вручную.",
+                  style="Muted.Card.TLabel", justify="left").pack(anchor="w", pady=(4, 8))
+
+        con_f = ttk.Frame(f, style="Card.TFrame", padding=(0, 4))
         con_f.pack(fill="x")
         ttk.Label(con_f, text="URL сервера", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4)
-        ttk.Entry(con_f, textvariable=v_url, width=42).grid(row=0, column=1, sticky="w", padx=(12, 0))
-        ttk.Label(con_f, text="Статус", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Label(con_f, textvariable=v_status, style="Muted.Card.TLabel").grid(row=1, column=1, sticky="w", padx=(12, 0))
+        ttk.Entry(con_f, textvariable=v_url, width=38).grid(row=0, column=1, sticky="w", padx=(12, 0))
+        ttk.Label(con_f, text="Gist ID каталога", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        v_gist = tk.StringVar(value=os.environ.get("SMT_CATALOG_GIST", ""))
+        ttk.Entry(con_f, textvariable=v_gist, width=38).grid(row=1, column=1, sticky="w", padx=(12, 0))
+        ttk.Label(con_f, text="Статус", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Label(con_f, textvariable=v_status, style="Muted.Card.TLabel").grid(row=2, column=1, sticky="w", padx=(12, 0))
 
         if connected:
             try:
@@ -1306,12 +1313,74 @@ class App:
             except Exception:
                 v_chat.set("Сервер недоступен")
             ttk.Label(con_f, textvariable=v_chat, style="Muted.Card.TLabel").grid(
-                row=2, column=0, columnspan=2, sticky="w", pady=(0, 4))
+                row=3, column=0, columnspan=2, sticky="w", pady=(0, 4))
+
+        # Список найденных серверов
+        v_servers_label = tk.StringVar(value="")
+        ttk.Label(f, textvariable=v_servers_label, style="Muted.Card.TLabel").pack(anchor="w", pady=(4, 0))
+        srv_list_f = ttk.Frame(f)
+        srv_list_f.pack(fill="x")
+        srv_tv = ttk.Treeview(srv_list_f, columns=("name", "progress", "users", "url"),
+                              show="headings", height=4, selectmode="browse")
+        srv_tv.heading("name", text="Сервер")
+        srv_tv.heading("progress", text="Прогресс")
+        srv_tv.heading("users", text="Польз.")
+        srv_tv.heading("url", text="URL")
+        srv_tv.column("name", width=180)
+        srv_tv.column("progress", width=80, anchor="center")
+        srv_tv.column("users", width=60, anchor="center")
+        srv_tv.column("url", width=200)
+        srv_tv.pack(fill="x")
+        srv_tv.pack_forget()  # скрыт пока не найдены серверы
+
+        def find_servers():
+            gist_id = v_gist.get().strip()
+            if not gist_id:
+                messagebox.showwarning("Серверы",
+                    "Введите Gist ID каталога.\n\nЕго создаёт хост при первом запуске сервера\n"
+                    "(с заполненным github_token и public_url в server_config.json).", parent=w)
+                return
+            v_servers_label.set("Ищу серверы…")
+            w.update()
+            try:
+                sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
+                import catalog
+                servers = catalog.best_servers(gist_id)
+                srv_tv.delete(*srv_tv.get_children())
+                if not servers:
+                    v_servers_label.set("Серверов не найдено")
+                    srv_tv.pack_forget()
+                    return
+                srv_tv.pack(fill="x")
+                for s in servers:
+                    prog = s.get("stats", {}).get("best_progress", 0)
+                    users = s.get("stats", {}).get("users", 0)
+                    srv_tv.insert("", "end", iid=s["server_id"],
+                                  values=(s.get("name", s["server_id"][:8]),
+                                          f"{prog:.0%}", users, s.get("url", "")))
+                v_servers_label.set(f"Найдено серверов: {len(servers)}  •  Выберите и нажмите «Подключиться»")
+                # Выбираем первый (лучший)
+                first = srv_tv.get_children()
+                if first:
+                    srv_tv.selection_set(first[0])
+                    url = srv_tv.item(first[0], "values")[3]
+                    v_url.set(url)
+            except Exception as e:
+                v_servers_label.set(f"Ошибка: {e}")
+                srv_tv.pack_forget()
+
+        def on_srv_select(e):
+            sel = srv_tv.selection()
+            if sel:
+                url = srv_tv.item(sel[0], "values")[3]
+                v_url.set(url)
+
+        srv_tv.bind("<<TreeviewSelect>>", on_srv_select)
 
         def connect():
             url = v_url.get().strip()
             if not url:
-                messagebox.showerror("Сервер", "Укажите URL сервера.", parent=w)
+                messagebox.showerror("Сервер", "Укажите URL сервера или найдите через каталог.", parent=w)
                 return
             v_status.set("Подключаюсь…")
             w.update()
@@ -1337,7 +1406,8 @@ class App:
 
         btns = ttk.Frame(f, style="Card.TFrame")
         btns.pack(fill="x", pady=(14, 0))
-        ttk.Button(btns, text="Подключиться", style="Accent.TButton", command=connect).pack(side="left")
+        ttk.Button(btns, text="🔍  Найти серверы", command=find_servers).pack(side="left")
+        ttk.Button(btns, text="Подключиться", style="Accent.TButton", command=connect).pack(side="left", padx=(8, 0))
         if connected:
             ttk.Button(btns, text="Выйти", command=disconnect).pack(side="left", padx=(8, 0))
         ttk.Button(btns, text="Закрыть", command=w.destroy).pack(side="right")
