@@ -57,11 +57,16 @@ class Server:
             "max_items": int(cfg.get("max_items_per_user", 20)),
         }, cfg.get("data_path", "server_data.json"))
         self._lock = threading.Lock()
-        # Убеждаемся что секция tokens есть
+        self._catalog_gist = cfg.get("catalog_gist_id", "")
+        self._catalog_token = cfg.get("github_token", "")
+        self._server_id = cfg.get("server_id", "") or str(uuid.uuid4())
+        self._server_url = cfg.get("public_url", "")
+        self._server_name = cfg.get("name", "")
+        # Сохраняем server_id обратно в конфиг
+        cfg["server_id"] = self._server_id
         if "tokens" not in self.tracker.data:
             self.tracker.data["tokens"] = {}
             self.tracker.save()
-        # Запускаем фоновые задачи
         t = threading.Thread(target=self._background, daemon=True)
         t.start()
         tc.log("Сервер запущен")
@@ -77,6 +82,47 @@ class Server:
                         self.tracker.daily()
                 except Exception as e:
                     tc.log(f"Фон: {e}")
+            # Публикуем в каталог раз в 5 минут
+            self._publish_tick = getattr(self, "_publish_tick", 0) + 1
+            if self._publish_tick >= 5 and self._catalog_token and self._server_url:
+                self._publish_tick = 0
+                try:
+                    self._publish_catalog()
+                except Exception as e:
+                    tc.log(f"Каталог: {e}")
+
+    def _get_stats(self):
+        items = self.tracker.data.get("items", {})
+        users = len(self.tracker.data.get("tokens", {}))
+        best = 0.0
+        for it in items.values():
+            if it.get("kind") != "collection":
+                continue
+            g = self.tracker.game(it.get("app")) if it.get("app") else {}
+            c = self.tracker.counts(it, g)
+            avail = c["ok"] + c["old"] + c["bad"]
+            if avail:
+                best = max(best, c["ok"] / avail)
+        return {"users": users, "items": len(items), "best_progress": round(best, 3)}
+
+    def _publish_catalog(self):
+        import sys as _sys, os as _os
+        _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+        import catalog
+        stats = self._get_stats()
+        gist_id, _sid = catalog.publish_server(
+            url=self._server_url,
+            token=self._catalog_token,
+            gist_id=self._catalog_gist or None,
+            name=self._server_name,
+            stats=stats,
+            server_id=self._server_id,
+        )
+        if not self._catalog_gist:
+            self._catalog_gist = gist_id
+            self.cfg["catalog_gist_id"] = gist_id
+            tc.log(f"Создан каталог Gist: https://gist.github.com/{gist_id}")
+        tc.log(f"Каталог обновлён: прогресс={stats['best_progress']:.0%}")
 
     # --- Авторизация ---
 
@@ -239,6 +285,17 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/")
         parts = [p for p in path.split("/") if p]
 
+        # GET /catalog — публичный, без авторизации
+        if method == "GET" and parts == ["catalog"]:
+            with srv._lock:
+                stats = srv._get_stats()
+            return self.send_json({
+                "server_id": srv._server_id,
+                "name": srv._server_name or srv._server_url,
+                "version": "1.1.0",
+                "stats": stats,
+            })
+
         # POST /register — без авторизации
         if method == "POST" and parts == ["register"]:
             body = self.read_body()
@@ -277,6 +334,9 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and parts == ["events"]:
                 data, code = srv.api_events(chat_id)
                 return self.send_json(data, code)
+            if method == "GET" and parts == ["catalog"]:
+                # Публичный — без авторизации
+                pass  # обработан выше
             if method == "POST" and parts == ["settings"]:
                 body = self.read_body()
                 data, code = srv.api_settings(chat_id, body)
